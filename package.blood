@@ -1,0 +1,5 @@
+Package {
+    name: "leaner"
+    entry: "leaner.main"
+    ffi: Ffi { symbols: ["madvise", "memmem", "mallopt", "memcpy", "malloc_trim", "exit"] }
+}

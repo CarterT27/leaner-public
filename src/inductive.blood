@@ -1,0 +1,1429 @@
+namespace leaner
+
+const MAX_POS_DEPTH: u32 = 64
+
+struct NestedVisit {
+    pub ind_name: u32,
+    pub us_off: u32,
+    pub us_len: u32,
+    pub params_off: u32,
+    pub params_len: u32,
+}
+
+struct PosState {
+    result_level: u32,
+    pub is_rec: bool,
+    pub is_reflexive: bool,
+    pub visited: Vec<NestedVisit>,
+    pub us_pool: Vec<u32>,
+    pub params_pool: Vec<u32>,
+}
+
+fn PosState.new(result_level: u32) -> PosState {
+    PosState {
+        result_level,
+        is_rec: false,
+        is_reflexive: false,
+        visited: [],
+        us_pool: [],
+        params_pool: [],
+    }
+}
+
+fn PosState.has_visited(
+    st: PosState,
+    ls: LevelStore,
+    env: Env,
+    ind_name: u32,
+    us: [u32],
+    params: [u32],
+) -> bool {
+    let n = st.visited.len()
+    let ulen = us.len()
+    let plen = params.len()
+    for i in 0..n {
+        let v = st.visited[i]
+        if v.ind_name == ind_name && v.us_len.to_u64() == ulen && v.params_len.to_u64() == plen {
+            let ok = true
+            let uo = v.us_off.to_u64()
+            for ui in 0..ulen {
+                if !ls.level_struct_eq(env, st.us_pool[uo + ui], us[ui]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                let po = v.params_off.to_u64()
+                for pi in 0..plen {
+                    if st.params_pool[po + pi] != params[pi] {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn PosState.record_visit(mut st: PosState, ind_name: u32, us: [u32], params: [u32]) {
+    let uo = st.us_pool.len().to_u32()
+    for ui in 0..us.len() {
+        st.us_pool.push(us[ui])
+    }
+    let po = st.params_pool.len().to_u32()
+    for pi in 0..params.len() {
+        st.params_pool.push(params[pi])
+    }
+    st.visited.push(NestedVisit {
+        ind_name,
+        us_off: uo,
+        us_len: us.len().to_u32(),
+        params_off: po,
+        params_len: params.len().to_u32(),
+    })
+}
+
+fn ind_u32_slice_contains(xs: [u32], target: u32) -> bool {
+    let n = xs.len()
+    for i in 0..n {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+fn ind_u32_slices_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// An error about the declaration `name`. Only errors need the name as text.
+fn ind_error(env: Env, kind: str, name: u32, what: str) -> KernelError {
+    let n = env.name_to_str(name)
+    KernelError.make(kind, "$n: $what")
+}
+
+fn ind_check_dup_u32s(env: Env, xs: [u32], err_kind: str, decl_name: u32, what: str) fails { KernelError } {
+    let n = xs.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if xs[i] == xs[j] {
+                let s = env.name_to_str(xs[i])
+                fail ind_error(env, err_kind, decl_name, "duplicate $what $s")
+            }
+        }
+    }
+}
+
+fn ind_check_pool_range(env: Env, off: u32, len: u32, pool_len: u64, decl_name: u32, what: str) fails { KernelError } {
+    let s = off.to_u64()
+    let n = len.to_u64()
+    if s > pool_len || n > pool_len - s {
+        fail ind_error(env, "InvalidInductive", decl_name, "$what pool range out of bounds")
+    }
+}
+
+fn ind_validate_base_expr(
+    mut es: ExprStore,
+    ls: LevelStore,
+    env: Env,
+    e: u32,
+    lparams: [u32],
+    decl_name: u32,
+    what: str,
+) fails { KernelError } {
+    if e == NONE_U32 || expr_index(e.to_u64()) >= env.base_exprs.len() {
+        fail ind_error(env, "InvalidExpr", decl_name, "invalid $what expression id")
+    }
+    let node = es.get(env, e)
+    if node.raw_range != 0 {
+        fail ind_error(env, "LooseBVar", decl_name, "loose bound variable in $what")
+    }
+    if expr_has_fvar(node) {
+        fail ind_error(env, "UnexpectedFVar", decl_name, "unexpected free variable in $what")
+    }
+    if es.has_undef_level_param_fast(ls, env, e, lparams) {
+        fail ind_error(env, "UniverseMismatch", decl_name, "undefined universe parameter in $what")
+    }
+}
+
+fn ind_check_const_levels_match_lparams(
+    es: ExprStore,
+    ls: LevelStore,
+    env: Env,
+    const_expr: u32,
+    lparams: [u32],
+    decl_name: u32,
+    what: str,
+) fails { KernelError } {
+    let hnode = es.get(env, const_expr)
+    if hnode.c.to_u64() != lparams.len() {
+        fail ind_error(env, "UniverseMismatch", decl_name, "wrong number of universe arguments in $what")
+    }
+    for li in 0..hnode.c {
+        let u_arg = es.const_us_at(env, const_expr, li)
+        let un = ls.get(env, u_arg)
+        if un.tag != LVL_PARAM || un.a != lparams[li.to_u64()] {
+            fail ind_error(env, "UniverseMismatch", decl_name, "universe argument mismatch in $what")
+        }
+    }
+}
+
+fn ind_check_expr_refs(
+    es: ExprStore,
+    ls: LevelStore,
+    env: Env,
+    root: u32,
+    block_order: u32,
+    allow_same_block_ind: bool,
+    all_names: [u32],
+    block_lparams: [u32],
+    decl_name: u32,
+    what: str,
+) fails { KernelError } {
+    let seen = Set.new<u32>()
+    let todo: Vec<u32> = []
+    todo.push(root)
+    while todo.len() > 0 {
+        let e = pop_u32(mut todo)
+        if seen.contains(e) { continue }
+        seen.insert(e)
+        let total_exprs = env.base_exprs.len() + es.scratch.len()
+        if e == NONE_U32 || expr_index(e.to_u64()) >= total_exprs {
+            fail ind_error(env, "InvalidExpr", decl_name, "invalid expression id in $what")
+        }
+        let node = es.get(env, e)
+        if node.tag == EXPR_CONST {
+            let target_id = env.find_decl_id(node.a)
+            if target_id == NONE_U32 {
+                let cname = env.name_to_str(node.a)
+                fail ind_error(env, "UnknownConst", decl_name, "unknown constant $cname in $what")
+            }
+            let target = env.decls[target_id.to_u64()]
+            if target.block_order > block_order {
+                let cname = env.name_to_str(node.a)
+                fail ind_error(env, "ForwardRef", decl_name, "forward reference to $cname in $what")
+            }
+            if target.block_order == block_order {
+                if !allow_same_block_ind {
+                    let cname = env.name_to_str(node.a)
+                    fail ind_error(env, "ForwardRef", decl_name, "illegal same-block reference to $cname in $what")
+                }
+                if target.kind != DECL_IND || !ind_u32_slice_contains(all_names, node.a) {
+                    let cname = env.name_to_str(node.a)
+                    fail ind_error(env, "ForwardRef", decl_name, "illegal same-block non-inductive reference to $cname in $what")
+                }
+                ind_check_const_levels_match_lparams(es, ls, env, e, block_lparams, decl_name, what)?
+            }
+        } else if node.tag == EXPR_PROJ {
+            let target_id = env.find_decl_id(node.a)
+            if target_id == NONE_U32 {
+                let cname = env.name_to_str(node.a)
+                fail ind_error(env, "UnknownConst", decl_name, "unknown projection type $cname in $what")
+            }
+            let target = env.decls[target_id.to_u64()]
+            if target.block_order >= block_order {
+                let cname = env.name_to_str(node.a)
+                fail ind_error(env, "ForwardRef", decl_name, "illegal projection on $cname in $what")
+            }
+        }
+        push_parts(node, mut todo)
+    }
+}
+
+pub fn ind_expr_mentions_any(es: ExprStore, env: Env, e: u32, names: [u32]) -> bool {
+    let seen = Set.new<u32>()
+    let todo: Vec<u32> = []
+    todo.push(e)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        if seen.contains(x) { continue }
+        seen.insert(x)
+        let node = es.get(env, x)
+        if (node.tag == EXPR_CONST || node.tag == EXPR_PROJ) && ind_u32_slice_contains(names, node.a) { return true }
+        push_parts(node, mut todo)
+    }
+    false
+}
+
+// Whether `e` has a free variable other than `allowed`.
+fn ind_has_other_fvar(es: ExprStore, env: Env, e: u32, allowed: [u32]) -> bool {
+    let seen = Set.new<u32>()
+    let todo: Vec<u32> = []
+    todo.push(e)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        let node = es.get(env, x)
+        if !expr_has_fvar(node) || seen.contains(x) { continue }
+        seen.insert(x)
+        if node.tag == EXPR_FVAR && !ind_u32_slice_contains(allowed, x) { return true }
+        push_parts(node, mut todo)
+    }
+    false
+}
+
+// Lean derives isRec and isReflexive from the types of the fields as they are written, even if the mention
+// of the block goes away when they are reduced. This includes the fields of nested containers.
+fn PosState.note_field(mut st: PosState, es: ExprStore, env: Env, ty: u32, all_names: [u32]) {
+    if !ind_expr_mentions_any(es, env, ty, all_names) { return }
+    st.is_rec = true
+    if es.get(env, ty).tag == EXPR_FORALL { st.is_reflexive = true }
+}
+
+// Checks the field type `field`, which may be of a container that a field of the block's constructor names.
+fn ind_check_pos_rec(
+    mut tc: TypeChecker,
+    env: Env,
+    field: u32,
+    all_names: [u32],
+    block_order: u32,
+    block_lparams: [u32],
+    param_fvars: [u32],
+    decl_name: u32,
+    outer_depth: u32,
+    mut state: PosState,
+) needs { Pages } fails { KernelError } {
+    state.note_field(tc.es, env, field, all_names)
+    let depth = outer_depth
+    let t = field
+    let wt = field
+    let node = tc.es.get(env, field)
+    loop {
+        if depth >= MAX_POS_DEPTH {
+            if ind_expr_mentions_any(tc.es, env, t, all_names) {
+                fail ind_error(env, "ResourceLimit", decl_name, "positivity check depth exceeded")
+            }
+            return
+        }
+        wt = tc.whnf(env, t)?
+        if !ind_expr_mentions_any(tc.es, env, wt, all_names) { return }
+        node = tc.es.get(env, wt)
+        if node.tag != EXPR_FORALL { break }
+        // As in Lean, any mention counts, even one that would go away by reduction.
+        if ind_expr_mentions_any(tc.es, env, node.b, all_names) {
+            fail ind_error(env, "PositivityError", decl_name, "non-positive occurrence of inductive type in domain of forall")
+        }
+        let fv = tc.es.mk_fvar(tc.push_local(node.a, node.b, NONE_U32))
+        t = tc.es.instantiate_one(env, node.c, fv)
+        depth += 1
+    }
+
+    if node.tag != EXPR_CONST && node.tag != EXPR_APP {
+        fail ind_error(env, "PositivityError", decl_name, "invalid occurrence of inductive type in constructor field")
+    }
+
+    let args: Vec<u32> = []
+    let head = tc.es.unwind_app(env, wt, mut args)
+    let hnode = tc.es.get(env, head)
+    if hnode.tag != EXPR_CONST {
+        fail ind_error(env, "PositivityError", decl_name, "inductive type occurs under non-constant head in constructor field")
+    }
+
+    if ind_u32_slice_contains(all_names, hnode.a) {
+        // Direct recursive occurrence of a type in the current mutual block
+        ind_check_const_levels_match_lparams(tc.es, tc.ls, env, head, block_lparams, decl_name, "recursive occurrence")?
+
+        let target_id = env.find_decl_id(hnode.a)
+        let target_decl = env.decls[target_id.to_u64()]
+        let target_info = env.ind_infos[target_decl.aux_idx.to_u64()]
+        let expected_args = target_info.num_params.to_u64() + target_info.num_indices.to_u64()
+        if args.len() != expected_args {
+            fail ind_error(env, "PositivityError", decl_name, "recursive inductive occurrence has wrong number of arguments")
+        }
+        let nparams = target_info.num_params.to_u64()
+        for ai in 0..args.len() {
+            if ind_expr_mentions_any(tc.es, env, args[ai], all_names) {
+                fail ind_error(env, "PositivityError", decl_name, "non-positive inductive occurrence in argument of recursive type")
+            }
+            if ai < nparams {
+                if args[ai] != param_fvars[ai] {
+                    if !tc.is_def_eq(env, args[ai], param_fvars[ai])? {
+                        fail ind_error(env, "InvalidInductive", decl_name, "recursive occurrence parameter does not match inductive parameter")
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Nested inductive occurrence: head must be an earlier DECL_IND
+    let j_id = env.find_decl_id(hnode.a)
+    if j_id == NONE_U32 {
+        let jname = env.name_to_str(hnode.a)
+        fail ind_error(env, "PositivityError", decl_name, "inductive type nested inside unknown constant $jname")
+    }
+    let j_decl = env.decls[j_id.to_u64()]
+    if j_decl.kind != DECL_IND {
+        let jname = env.name_to_str(hnode.a)
+        fail ind_error(env, "PositivityError", decl_name, "inductive type nested inside non-inductive constant $jname")
+    }
+    if j_decl.block_order >= block_order {
+        let jname = env.name_to_str(hnode.a)
+        fail ind_error(env, "ForwardRef", decl_name, "invalid nested inductive reference to $jname")
+    }
+    let j_info = env.ind_infos[j_decl.aux_idx.to_u64()]
+    let j_nparams = j_info.num_params.to_u64()
+    let j_nindices = j_info.num_indices.to_u64()
+    if args.len() != j_nparams + j_nindices {
+        let jname = env.name_to_str(hnode.a)
+        fail ind_error(env, "PositivityError", decl_name, "nested inductive $jname is not fully applied")
+    }
+    if hnode.c != j_decl.lparams_len {
+        let jname = env.name_to_str(hnode.a)
+        fail ind_error(env, "UniverseMismatch", decl_name, "wrong number of universe arguments for nested inductive $jname")
+    }
+
+    // Indices of the nested inductive cannot mention any inductive in the current block
+    for idx_i in j_nparams..args.len() {
+        if ind_expr_mentions_any(tc.es, env, args[idx_i], all_names) {
+            let jname = env.name_to_str(hnode.a)
+            fail ind_error(env, "PositivityError", decl_name, "inductive type occurs in index argument of nested inductive $jname")
+        }
+    }
+
+    let j_us = Vec.with_capacity<u32>(hnode.c.to_u64())
+    tc.es.copy_const_us(env, head, mut j_us)
+    let j_param_args = args.view_of()[0..j_nparams]
+
+    // The parameters become part of an auxiliary type, which is outside of every binder of the constructor.
+    for p in 0..j_nparams {
+        if ind_has_other_fvar(tc.es, env, j_param_args[p], param_fvars) {
+            let jname = env.name_to_str(hnode.a)
+            fail ind_error(env, "InvalidInductive", decl_name, "parameter of nested inductive $jname depends on a local variable")
+        }
+    }
+
+    // Avoid infinite recursion on recursive nested containers (e.g. List, Array)
+    if state.has_visited(tc.ls, env, hnode.a, j_us.view_of(), j_param_args) {
+        return
+    }
+    state.record_visit(hnode.a, j_us.view_of(), j_param_args)
+
+    // Lean expands a nested container into an auxiliary member of this
+    // mutual block. Its result universe must agree with the outer type,
+    // and the specialized index telescope must be independent of the block.
+    let applied = tc.es.mk_app_n(env, head, j_param_args)
+    let container_ty = tc.infer_type(env, applied, false)?
+    if ind_expr_mentions_any(tc.es, env, container_ty, all_names) {
+        fail ind_error(env, "PositivityError", decl_name, "nested index type mentions the current block")
+    }
+    let sort = tc.infer_type(env, wt, false)?
+    let level = tc.ensure_sort(env, sort)?
+    if !tc.ls.is_equiv(env, level, state.result_level) {
+        fail ind_error(env, "UniverseMismatch", decl_name, "nested container has a different result universe")
+    }
+
+    // Every constructor of the nested inductive, instantiated with j_us and j_param_args,
+    // must have strictly positive field types with respect to all_names.
+    let j_lparams = decl_lparams_view(env, j_decl)
+
+    let jc_start = j_info.ctors_off.to_u64()
+    let jc_end = jc_start + j_info.ctors_len.to_u64()
+    for jci in jc_start..jc_end {
+        let jc_name = env.decl_names_pool[jci]
+        let jc_id = env.find_decl_id(jc_name)
+        if jc_id == NONE_U32 {
+            let jcname = env.name_to_str(jc_name)
+            fail ind_error(env, "PositivityError", decl_name, "missing constructor $jcname of nested inductive")
+        }
+        let jc_decl = tc.window.decl(env, jc_id)
+        if jc_decl.kind != DECL_CTOR {
+            let jcname = env.name_to_str(jc_name)
+            fail ind_error(env, "PositivityError", decl_name, "invalid constructor $jcname of nested inductive")
+        }
+        let jc_info = env.ctor_infos[jc_decl.aux_idx.to_u64()]
+        let cur = tc.es.subst_level_params(mut tc.ls, env, jc_decl.type_expr, j_lparams, j_us.view_of())
+
+        // Substitute J's parameters with j_param_args
+        for pi in 0..j_nparams {
+            let wt_p = tc.whnf(env, cur)?
+            let wn_p = tc.es.get(env, wt_p)
+            if wn_p.tag != EXPR_FORALL {
+                fail ind_error(env, "PositivityError", decl_name, "nested inductive constructor missing parameter binder")
+            }
+            cur = tc.es.instantiate_one(env, wn_p.c, j_param_args[pi])
+        }
+
+        // Recursively check every field of J's constructor
+        for fi in 0..jc_info.num_fields {
+            let wt_f = tc.whnf(env, cur)?
+            let wn_f = tc.es.get(env, wt_f)
+            if wn_f.tag != EXPR_FORALL {
+                fail ind_error(env, "PositivityError", decl_name, "nested inductive constructor missing field binder")
+            }
+            let f_ty = wn_f.b
+            ind_check_pos_rec(
+                mut tc,
+                env,
+                f_ty,
+                all_names,
+                block_order,
+                block_lparams,
+                param_fvars,
+                decl_name,
+                depth + 1,
+                mut state,
+            )?
+            let fv_id = tc.push_local(wn_f.a, f_ty, NONE_U32)
+            let fv = tc.es.mk_fvar(fv_id)
+            cur = tc.es.instantiate_one(env, wn_f.c, fv)
+        }
+    }
+}
+
+fn ind_check_ctor_with_ind(
+    mut tc: TypeChecker,
+    env: Env,
+    ctor_decl: DeclEntry,
+    ind_decl: DeclEntry,
+    ind_info: IndInfo,
+    ind_param_fvars: [u32],
+    ind_param_types: [u32],
+    ind_lvl: u32,
+    impredicative: bool,
+    all_names: [u32],
+    lparams: [u32],
+    decl_name: u32,
+    mut pos_state: PosState,
+) needs { Pages } fails { KernelError } {
+    let cinfo = env.ctor_infos[ctor_decl.aux_idx.to_u64()]
+    let cur = ctor_decl.type_expr
+    let nparams = ind_info.num_params.to_u64()
+
+    // Open params and verify they match parent inductive's parameter telescope
+    for pi in 0..nparams {
+        let wt = tc.whnf(env, cur)?
+        let wn = tc.es.get(env, wt)
+        if wn.tag != EXPR_FORALL {
+            fail ind_error(env, "InvalidCtor", decl_name, "constructor type missing parameter binder")
+        }
+        // Parameter binders must not reference the inductive block being declared
+        ind_check_expr_refs(
+            tc.es,
+            tc.ls,
+            env,
+            wn.b,
+            ind_decl.block_order,
+            false,
+            all_names,
+            lparams,
+            decl_name,
+            "constructor parameter",
+        )?
+        if wn.b != ind_param_types[pi] {
+            if !tc.is_def_eq(env, wn.b, ind_param_types[pi])? {
+                fail ind_error(env, "InvalidCtor", decl_name, "constructor parameter type does not match inductive parameter")
+            }
+        }
+        cur = tc.es.instantiate_one(env, wn.c, ind_param_fvars[pi])
+    }
+
+    // Open fields and check strict (including nested) positivity + universe bounds
+    for fi in 0..cinfo.num_fields {
+        let wt = tc.whnf(env, cur)?
+        let wn = tc.es.get(env, wt)
+        if wn.tag != EXPR_FORALL {
+            fail ind_error(env, "InvalidCtor", decl_name, "constructor type missing field binder")
+        }
+        let field_ty = wn.b
+        if !impredicative {
+            let fty_sort_expr = tc.infer_type(env, field_ty, false)?
+            let f_lvl = tc.ensure_sort(env, fty_sort_expr)?
+            if !tc.ls.is_geq(env, ind_lvl, f_lvl) {
+                fail ind_error(env, "UniverseMismatch", decl_name, "constructor field universe exceeds inductive universe")
+            }
+        }
+        ind_check_pos_rec(
+            mut tc,
+            env,
+            field_ty,
+            all_names,
+            ind_decl.block_order,
+            lparams,
+            ind_param_fvars,
+            decl_name,
+            0,
+            mut pos_state,
+        )?
+        let fv_id = tc.push_local(wn.a, field_ty, NONE_U32)
+        let fv = tc.es.mk_fvar(fv_id)
+        cur = tc.es.instantiate_one(env, wn.c, fv)
+    }
+
+    // Verify result type is headed by Const(cinfo.induct, lparams) applied to params + indices
+    let res_wt = tc.whnf(env, cur)?
+    let res_args: Vec<u32> = []
+    let head = tc.es.unwind_app(env, res_wt, mut res_args)
+    let hnode = tc.es.get(env, head)
+    if hnode.tag != EXPR_CONST || hnode.a != cinfo.induct {
+        fail ind_error(env, "InvalidCtor", decl_name, "constructor result type is not headed by parent inductive")
+    }
+    ind_check_const_levels_match_lparams(tc.es, tc.ls, env, head, lparams, decl_name, "constructor result type")?
+    let expected_res_args = nparams + ind_info.num_indices.to_u64()
+    if res_args.len() != expected_res_args {
+        fail ind_error(env, "InvalidCtor", decl_name, "constructor result type has wrong number of arguments")
+    }
+    let ai = 0u64
+    while ai < nparams {
+        if res_args[ai] != ind_param_fvars[ai] {
+            let eq = tc.is_def_eq(env, res_args[ai], ind_param_fvars[ai])?
+            if !eq {
+                fail ind_error(env, "InvalidCtor", decl_name, "constructor result type parameter mismatch")
+            }
+        }
+        ai += 1
+    }
+    // Index arguments in constructor result type must not mention any inductive in the block
+    while ai < expected_res_args {
+        if ind_expr_mentions_any(tc.es, env, res_args[ai], all_names) {
+            fail ind_error(env, "PositivityError", decl_name, "inductive type occurs in constructor result index")
+        }
+        ai += 1
+    }
+}
+
+// ---------- parsed terms ----------
+//
+// Most checks on inductive types only compare a term with an expected form.
+// These helpers do that on the parsed terms, where a binder's variable is an
+// index, instead of opening the binders one by one.
+
+const DIRECT_SORT_FUEL: u32 = 2000
+
+fn direct_is_var(env: Env, e: u32, i: u64) -> bool {
+    let n = env.base_exprs[expr_index(e.to_u64())]
+    n.tag == EXPR_BVAR && n.a.to_u64() == i
+}
+
+// The constant `name` at exactly the universe parameters `lparams`.
+fn direct_is_const(env: Env, e: u32, name: u32, lparams: [u32]) -> bool {
+    let n = env.base_exprs[expr_index(e.to_u64())]
+    if n.tag != EXPR_CONST || n.a != name || n.c.to_u64() != lparams.len() { return false }
+    for i in 0..n.c {
+        let l = env.base_levels[env.base_us_pool[(n.b + i).to_u64()].to_u64()]
+        if l.tag != LVL_PARAM || l.a != lparams[i.to_u64()] { return false }
+    }
+    true
+}
+
+// Strips `n` last arguments, which must be variables `lo + n - 1, ..., lo`.
+// Returns what they are applied to, or NONE_U32.
+fn direct_strip_vars(env: Env, e: u32, n: u64, lo: u64) -> u32 {
+    let cur = e
+    for i in 0..n {
+        let x = env.base_exprs[expr_index(cur.to_u64())]
+        if x.tag != EXPR_APP || !direct_is_var(env, x.b, lo + i) { return NONE_U32 }
+        cur = x.a
+    }
+    cur
+}
+
+// Lean leaves the annotations `outParam T`, `optParam T v` and `autoParam T t`
+// out of the binders of a recursor. They are applications of definitions with
+// the value `fun x ys => x`, and so definitionally equal to `T`.
+fn direct_unannotated(mut w: Window, env: Env, e: u32) -> u32 needs { Pages } {
+    let cur = e
+    loop {
+        let head = cur
+        let first = cur
+        let argc = 0u64
+        let n = env.base_exprs[expr_index(head.to_u64())]
+        while n.tag == EXPR_APP {
+            first = n.b
+            head = n.a
+            argc += 1
+            n = env.base_exprs[expr_index(head.to_u64())]
+        }
+        if argc == 0 || n.tag != EXPR_CONST { return cur }
+        let id = env.find_decl_id(n.a)
+        if id == NONE_U32 || env.decls[id.to_u64()].kind != DECL_DEF { return cur }
+        let value = env.decls[id.to_u64()].value_expr
+        if value == NONE_U32 { value = w.value_of(env, id) }
+        for i in 0..argc {
+            let v = env.base_exprs[expr_index(value.to_u64())]
+            if v.tag != EXPR_LAM { return cur }
+            value = v.c
+        }
+        if !direct_is_var(env, value, argc - 1) { return cur }
+        cur = first
+    }
+}
+
+// The level of the sort that the type `e` belongs to, or NONE_U32 if finding
+// it takes a reduction. `e` must be well typed. `context` has the type of each
+// variable, innermost last, as it was written below the ones before it.
+// Forms the same levels as TypeChecker.infer_type.
+fn direct_sort(mut w: Window, mut ls: LevelStore, env: Env, e: u32, mut context: Vec<u32>, mut fuel: u32) -> u32 needs { Pages } {
+    if fuel == 0 { return NONE_U32 }
+    fuel -= 1
+    let n = env.base_exprs[expr_index(e.to_u64())]
+    if n.tag == EXPR_SORT { return ls.mk_succ(env, n.a) }
+    if n.tag == EXPR_FORALL {
+        let a = direct_sort(mut w, mut ls, env, n.b, mut context, mut fuel)
+        if a == NONE_U32 { return NONE_U32 }
+        context.push(n.b)
+        let b = direct_sort(mut w, mut ls, env, n.c, mut context, mut fuel)
+        context.truncate(context.len() - 1)
+        if b == NONE_U32 { return NONE_U32 }
+        return ls.mk_imax(env, a, b)
+    }
+    let argc = 0u64
+    while n.tag == EXPR_APP {
+        argc += 1
+        n = env.base_exprs[expr_index(n.a.to_u64())]
+    }
+    let ty = NONE_U32
+    let decl = NONE_U32
+    if n.tag == EXPR_BVAR && n.a.to_u64() < context.len() {
+        ty = direct_unannotated(mut w, env, context[context.len() - 1 - n.a.to_u64()])
+    } else if n.tag == EXPR_CONST {
+        decl = env.find_decl_id(n.a)
+        if decl != NONE_U32 { ty = w.decl(env, decl).type_expr }
+    }
+    if ty == NONE_U32 { return NONE_U32 }
+    while argc > 0 {
+        let t = env.base_exprs[expr_index(ty.to_u64())]
+        if t.tag != EXPR_FORALL { return NONE_U32 }
+        ty = t.c
+        argc -= 1
+    }
+    let sort = env.base_exprs[expr_index(ty.to_u64())]
+    if sort.tag != EXPR_SORT { return NONE_U32 }
+    if n.tag == EXPR_BVAR || n.c == 0 { return sort.a }
+    let d = env.decls[decl.to_u64()]
+    if d.lparams_len != n.c { return NONE_U32 }
+    let u = n.b.to_u64()
+    ls.subst_params(env, sort.a, decl_lparams_view(env, d), env.base_us_pool.view_of()[u..u + n.c.to_u64()])
+}
+
+const MARK_NONE: u32 = 0
+const MARK_CLEAN: u32 = 1
+const MARK_BLOCK: u32 = 2
+const DIRECT_MARK_FUEL: u32 = 400
+
+// Checks one inductive block on the parsed terms. It accepts only what the
+// functions above accept, and never rejects: they decide the rest.
+struct IndDirect {
+    only: bool, // leave a block alone when these checks do not decide it
+    order: u32,
+    names: Vec<u32>,
+    lparams: Vec<u32>,
+    marks: Seen, // terms checked in this block
+    steps: u64, // for them
+    params: Vec<u32>, // parameter types of the first inductive type
+    context: Vec<u32>, // types of the binders passed so far
+    vars: Vec<u32>, // free variables for the first binders in `context`, if needed
+    seen: FlatSetU64,
+}
+
+fn IndDirect.new(only: bool) -> IndDirect {
+    IndDirect {
+        only,
+        order: 0,
+        names: [],
+        lparams: [],
+        marks: Seen.new(),
+        steps: 0,
+        params: [],
+        context: [],
+        vars: [],
+        seen: FlatSetU64.new(256, 16_384),
+    }
+}
+
+fn IndDirect.start(mut d: IndDirect, order: u32, names: [u32], lparams: [u32]) {
+    d.order = order
+    d.names.clear()
+    for i in 0..names.len() {
+        d.names.push(names[i])
+    }
+    d.lparams.clear()
+    for i in 0..lparams.len() {
+        d.lparams.push(lparams[i])
+    }
+    d.marks.reset()
+    d.steps = 0
+    d.params.clear()
+    d.vars.clear()
+}
+
+fn IndDirect.mark_const(d: IndDirect, ls: LevelStore, env: Env, e: u32, n: ExprNode) -> u32 {
+    let id = env.find_decl_id(n.a)
+    if id == NONE_U32 { return MARK_NONE }
+    let target = env.decls[id.to_u64()]
+    if target.block_order < d.order {
+        for i in 0..n.c {
+            if ls.has_undef_param(env, env.base_us_pool[(n.b + i).to_u64()], d.lparams.view_of()) { return MARK_NONE }
+        }
+        return MARK_CLEAN
+    }
+    if target.block_order == d.order && target.kind == DECL_IND
+        && ind_u32_slice_contains(d.names.view_of(), n.a)
+        && direct_is_const(env, e, n.a, d.lparams.view_of())
+    {
+        return MARK_BLOCK
+    }
+    MARK_NONE
+}
+
+// Whether `e` mentions the block. MARK_NONE unless every constant in `e` is
+// from an earlier block or a type of this one at its own parameters, and every
+// universe parameter is one of the block's.
+@inline(always)
+fn IndDirect.mark(mut d: IndDirect, ls: LevelStore, env: Env, e: u32, fuel: u32) -> u32 {
+    let n = env.base_exprs[expr_index(e.to_u64())]
+    if n.tag == EXPR_BVAR || is_nat_lit_tag(n.tag) || n.tag == EXPR_LIT_STR || n.tag == EXPR_LIT_BYTES {
+        return MARK_CLEAN
+    }
+    let known = d.marks.get(e)
+    if known != MARK_NONE { known } else { d.mark_new(ls, env, e, n, fuel) }
+}
+
+// The same for the node `node` of `e`, which is no leaf and not in `marks`. One part is walked here.
+@overflow(wrap)
+@inline(never)
+fn IndDirect.mark_new(mut d: IndDirect, ls: LevelStore, env: Env, e: u32, node: ExprNode, fuel_left: u32) -> u32 {
+    let n = node
+    let id = e
+    let fuel = fuel_left
+    let all = MARK_CLEAN // of the parts before
+    loop {
+        d.steps += 1
+        if fuel == 0 || d.steps > SEEN_STEPS { return MARK_NONE }
+        fuel -= 1
+        let m = MARK_CLEAN
+        let next = NONE_U32
+        if n.tag == EXPR_SORT {
+            m = if ls.has_undef_param(env, n.a, d.lparams.view_of()) { MARK_NONE } else { MARK_CLEAN }
+        } else if n.tag == EXPR_CONST {
+            m = d.mark_const(ls, env, id, n)
+        } else if n.tag == EXPR_APP {
+            m = d.mark(ls, env, n.b, fuel)
+            next = n.a
+        } else if n.tag == EXPR_LAM || n.tag == EXPR_FORALL {
+            m = d.mark(ls, env, n.b, fuel)
+            next = n.c
+        } else if n.tag == EXPR_LET {
+            m = d.mark(ls, env, n.b, fuel)
+            let value = d.mark(ls, env, n.c, fuel)
+            if m == MARK_NONE || value == MARK_NONE { return MARK_NONE }
+            if value > m { m = value }
+            next = n.d
+        } else if n.tag == EXPR_PROJ {
+            let of = env.find_decl_id(n.a)
+            if of == NONE_U32 || env.decls[of.to_u64()].block_order >= d.order { return MARK_NONE }
+            next = n.c
+        } else {
+            return MARK_NONE
+        }
+        if m == MARK_NONE { return MARK_NONE }
+        if m > all { all = m }
+        if next == NONE_U32 { break }
+        // As in IndDirect.mark.
+        n = env.base_exprs[expr_index(next.to_u64())]
+        if n.tag == EXPR_BVAR || is_nat_lit_tag(n.tag) || n.tag == EXPR_LIT_STR || n.tag == EXPR_LIT_BYTES { break }
+        let known = d.marks.get(next)
+        if known != MARK_NONE {
+            if known > all { all = known }
+            break
+        }
+        id = next
+    }
+    d.marks.put(e, all)
+    all
+}
+
+// The same for a part of a term that is valid. Mostly `marks` still has it.
+fn IndDirect.is_clean(mut d: IndDirect, ls: LevelStore, env: Env, e: u32) -> bool {
+    d.mark(ls, env, e, DIRECT_MARK_FUEL) == MARK_CLEAN
+}
+
+// The checks of ind_validate_base_expr and ind_check_expr_refs.
+fn IndDirect.is_valid(mut d: IndDirect, ls: LevelStore, env: Env, e: u32, allow_block: bool) -> bool {
+    if e == NONE_U32 || expr_index(e.to_u64()) >= env.base_exprs.len() { return false }
+    let n = env.base_exprs[expr_index(e.to_u64())]
+    if loaded_range(n) != 0 || expr_has_fvar(n) { return false }
+    let m = d.mark(ls, env, e, DIRECT_MARK_FUEL)
+    m == MARK_CLEAN || (allow_block && m == MARK_BLOCK)
+}
+
+// The universe of the inductive type `e`, or NONE_U32 if its binders or sort
+// are not in plain sight. All types of the block must have the same parameters.
+fn IndDirect.read_type(mut d: IndDirect, env: Env, e: u32, num_params: u64, num_indices: u64, first: bool) -> u32 {
+    let cur = e
+    for i in 0..num_params + num_indices {
+        let n = env.base_exprs[expr_index(cur.to_u64())]
+        if n.tag != EXPR_FORALL { return NONE_U32 }
+        if i < num_params {
+            if first { d.params.push(n.b) } else if i >= d.params.len() || d.params[i] != n.b { return NONE_U32 }
+        }
+        cur = n.c
+    }
+    let n = env.base_exprs[expr_index(cur.to_u64())]
+    if n.tag == EXPR_SORT { n.a } else { NONE_U32 }
+}
+
+// Whether `e` is a type of the block applied to the parameters and to indices
+// that do not mention the block. The last parameter is variable `last`.
+fn IndDirect.is_block_type(mut d: IndDirect, ls: LevelStore, env: Env, e: u32, last: u64) -> bool {
+    let head = e
+    let argc = 0u64
+    let n = env.base_exprs[expr_index(head.to_u64())]
+    while n.tag == EXPR_APP {
+        head = n.a
+        argc += 1
+        n = env.base_exprs[expr_index(head.to_u64())]
+    }
+    if n.tag != EXPR_CONST || !ind_u32_slice_contains(d.names.view_of(), n.a) { return false }
+    let info = env.ind_infos[env.decls[env.find_decl_id(n.a).to_u64()].aux_idx.to_u64()]
+    if argc != info.num_params.to_u64() + info.num_indices.to_u64() { return false }
+    let cur = e
+    for i in 0..info.num_indices {
+        let x = env.base_exprs[expr_index(cur.to_u64())]
+        if !d.is_clean(ls, env, x.b) { return false }
+        cur = x.a
+    }
+    direct_strip_vars(env, cur, info.num_params.to_u64(), last) == head
+}
+
+fn IndDirect.mentions(mut d: IndDirect, es: ExprStore, env: Env, e: u32, fuel: u32) -> bool {
+    let n = es.get(env, e)
+    if n.tag == EXPR_CONST { return ind_u32_slice_contains(d.names.view_of(), n.a) }
+    if n.tag != EXPR_APP && n.tag != EXPR_LAM && n.tag != EXPR_FORALL && n.tag != EXPR_LET && n.tag != EXPR_PROJ {
+        return false
+    }
+    if d.seen.contains(e.to_u64()) { return false }
+    if fuel == 0 { return true }
+    d.seen.insert(e.to_u64())
+    let f = fuel - 1
+    if n.tag == EXPR_APP { return d.mentions(es, env, n.a, f) || d.mentions(es, env, n.b, f) }
+    if n.tag == EXPR_PROJ {
+        return ind_u32_slice_contains(d.names.view_of(), n.a) || d.mentions(es, env, n.c, f)
+    }
+    d.mentions(es, env, n.b, f) || d.mentions(es, env, n.c, f)
+        || (n.tag == EXPR_LET && d.mentions(es, env, n.d, f))
+}
+
+// Whether the field type `e`, below the binders in `context`, reduces to a
+// type that mentions the block. Then a definition refers to the block ahead of
+// it. The answer is also yes if the reduction fails.
+fn IndDirect.reduces_to_block(mut d: IndDirect, mut tc: TypeChecker, env: Env, e: u32) -> bool needs { Pages } {
+    while d.vars.len() < d.context.len() {
+        let ty = tc.es.instantiate_rev(env, d.context[d.vars.len()], d.vars.view_of())
+        let fvar_id = tc.push_local(0, ty, NONE_U32)
+        d.vars.push(tc.es.mk_fvar(fvar_id))
+    }
+    let opened = tc.es.instantiate_rev(env, e, d.vars.view_of())
+    let reduced = try { tc.whnf(env, opened)? } catch { KernelError { .. } => { return true } }
+    d.seen.reset()
+    d.mentions(tc.es, env, reduced, DIRECT_MARK_FUEL)
+}
+
+// The checks of ind_check_ctor_with_ind, for a constructor whose type is valid
+// and well formed.
+fn IndDirect.accepts_ctor(
+    mut d: IndDirect,
+    mut tc: TypeChecker,
+    env: Env,
+    ctor: DeclEntry,
+    info: IndInfo,
+    ind_lvl: u32,
+    impredicative: bool,
+    mut state: PosState,
+) -> bool needs { Pages } {
+    let num_fields = env.ctor_infos[ctor.aux_idx.to_u64()].num_fields.to_u64()
+    let num_params = info.num_params.to_u64()
+    let is_rec = false
+    let is_reflexive = false
+    d.context.clear()
+    // All constructors have the same parameters, so their variables stay.
+    if d.vars.len() > num_params { d.vars.truncate(num_params) }
+    let cur = ctor.type_expr
+    for i in 0..num_params + num_fields {
+        let n = env.base_exprs[expr_index(cur.to_u64())]
+        if n.tag != EXPR_FORALL { return false }
+        if i < num_params {
+            if i >= d.params.len() || n.b != d.params[i] { return false }
+        } else {
+            if !impredicative {
+                let fuel = DIRECT_SORT_FUEL
+                let lvl = direct_sort(mut tc.window, mut tc.ls, env, n.b, mut d.context, mut fuel)
+                if lvl == NONE_U32 || !tc.ls.is_geq(env, ind_lvl, lvl) { return false }
+            }
+            let t = env.base_exprs[expr_index(n.b.to_u64())]
+            if !d.is_clean(tc.ls, env, n.b) {
+                // A recursive field `(y : T) -> ... -> I params indices`.
+                let body = n.b
+                let arity = 0u64
+                while t.tag == EXPR_FORALL {
+                    if !d.is_clean(tc.ls, env, t.b) { return false }
+                    arity += 1
+                    body = t.c
+                    t = env.base_exprs[expr_index(body.to_u64())]
+                }
+                if arity >= MAX_POS_DEPTH.to_u64() || !d.is_block_type(tc.ls, env, body, i - num_params + arity) { return false }
+                is_rec = true
+                if arity > 0 { is_reflexive = true }
+            } else if t.tag != EXPR_FORALL && t.tag != EXPR_SORT {
+                while t.tag == EXPR_APP { t = env.base_exprs[expr_index(t.a.to_u64())] }
+                let is_normal = t.tag == EXPR_BVAR || (t.tag == EXPR_CONST
+                    && env.decls[env.find_decl_id(t.a).to_u64()].kind == DECL_IND)
+                if !is_normal && !d.only && d.reduces_to_block(mut tc, env, n.b) { return false }
+            }
+        }
+        d.context.push(n.b)
+        cur = n.c
+    }
+    let result = env.base_exprs[expr_index(cur.to_u64())]
+    while result.tag == EXPR_APP { result = env.base_exprs[expr_index(result.a.to_u64())] }
+    if result.tag != EXPR_CONST || result.a != env.ctor_infos[ctor.aux_idx.to_u64()].induct { return false }
+    if !d.is_block_type(tc.ls, env, cur, num_fields) { return false }
+    if is_rec { state.is_rec = true }
+    if is_reflexive { state.is_reflexive = true }
+    true
+}
+
+// Opens the parameters of the first inductive type, whose binders are in plain
+// sight, for the constructors and types that the direct checks leave over.
+fn ind_open_params(mut tc: TypeChecker, env: Env, e: u32, num_params: u64, mut fvars: Vec<u32>, mut types: Vec<u32>) {
+    let cur = e
+    while fvars.len() < num_params {
+        let n = tc.es.get(env, cur)
+        let fv = tc.es.mk_fvar(tc.push_local(n.a, n.b, NONE_U32))
+        fvars.push(fv)
+        types.push(n.b)
+        cur = tc.es.instantiate_one(env, n.c, fv)
+    }
+}
+
+// With `direct.only`, this stops and returns false where the direct checks do
+// not decide. Then it reduces no term, so that it is safe before any check of
+// the environment, and assumes two things that the check of the declarations
+// establishes: the types of the block's members are well formed, and no
+// earlier declaration refers to the block.
+fn validate_single_ind_block(
+    mut tc: TypeChecker,
+    mut direct: IndDirect,
+    env: Env,
+    b_start: u64,
+    b_end: u64,
+) -> bool needs { Pages } fails { KernelError } {
+    let inds: Vec<u32> = []
+    let ctors: Vec<u32> = []
+    let block_order = env.decls[b_start].block_order
+    let seen_ctor_phase = false
+    let seen_rec_phase = false
+
+    for idx in b_start..b_end {
+        let d = env.decls[idx]
+        if d.block_order != block_order {
+            fail ind_error(env, "InvalidInductive", d.name, "inconsistent block_order within inductive block")
+        }
+        if d.kind == DECL_IND {
+            if seen_ctor_phase || seen_rec_phase {
+                fail ind_error(env, "InvalidInductive", d.name, "inductive type appears out of order in block")
+            }
+            if d.aux_idx.to_u64() >= env.ind_infos.len() {
+                fail ind_error(env, "InvalidInductive", d.name, "ind aux_idx out of bounds")
+            }
+            inds.push(idx.to_u32())
+        } else if d.kind == DECL_CTOR {
+            if seen_rec_phase {
+                fail ind_error(env, "InvalidInductive", d.name, "constructor appears after recursor in block")
+            }
+            seen_ctor_phase = true
+            if d.aux_idx.to_u64() >= env.ctor_infos.len() {
+                fail ind_error(env, "InvalidCtor", d.name, "ctor aux_idx out of bounds")
+            }
+            ctors.push(idx.to_u32())
+        } else if d.kind == DECL_REC {
+            // Recursors are validated/reconstructed separately.
+            seen_rec_phase = true
+        } else {
+            fail ind_error(env, "InvalidInductive", d.name, "unexpected declaration kind in inductive block")
+        }
+    }
+
+    let n_inds = inds.len()
+    if n_inds == 0 {
+        fail KernelError.make("InvalidInductive", "inductive block contains no inductive types")
+    }
+
+    // Collect canonical block names (inds) and check for duplicate names
+    let ind_names = Vec.with_capacity<u32>(n_inds)
+    for ii in 0..n_inds {
+        let d = env.decls[inds[ii].to_u64()]
+        ind_names.push(d.name)
+    }
+    let first_ind = tc.window.decl(env, inds[0])
+    let first_info = env.ind_infos[first_ind.aux_idx.to_u64()]
+    ind_check_dup_u32s(env, ind_names.view_of(), "InvalidInductive", first_ind.name, "inductive name")?
+
+    ind_check_pool_range(env, first_ind.lparams_off, first_ind.lparams_len, env.decl_lparams_pool.len(), first_ind.name, "levelParams")?
+    let block_lparams = decl_lparams_view(env, first_ind)
+    ind_check_dup_u32s(env, block_lparams, "UniverseMismatch", first_ind.name, "level parameter")?
+    let block_nparams = first_info.num_params
+    let block_safety = first_ind.safety
+
+    // Collect block ctor names and check for duplicates
+    let ctor_names = Vec.with_capacity<u32>(ctors.len())
+    let ci = 0u64
+    while ci < ctors.len() {
+        ctor_names.push(env.decls[ctors[ci].to_u64()].name)
+        ci += 1
+    }
+    ind_check_dup_u32s(env, ctor_names.view_of(), "InvalidCtor", first_ind.name, "constructor name")?
+
+    // Check all/ctors/cidx/lparams/numParams/safety consistency across the block
+    let claimed_ctors: u64 = 0
+    let claimed = Vec.with_capacity<bool>(ctors.len())
+    while claimed.len() < ctors.len() {
+        claimed.push(false)
+    }
+    for ii in 0..n_inds {
+        let d = env.decls[inds[ii].to_u64()]
+        let info = env.ind_infos[d.aux_idx.to_u64()]
+
+        ind_check_pool_range(env, d.lparams_off, d.lparams_len, env.decl_lparams_pool.len(), d.name, "levelParams")?
+        ind_check_pool_range(env, info.all_off, info.all_len, env.decl_names_pool.len(), d.name, "all")?
+        ind_check_pool_range(env, info.ctors_off, info.ctors_len, env.decl_names_pool.len(), d.name, "ctors")?
+
+        let d_lparams = decl_lparams_view(env, d)
+        if !ind_u32_slices_eq(d_lparams, block_lparams) {
+            fail ind_error(env, "UniverseMismatch", d.name, "mutual inductive levelParams mismatch")
+        }
+        if info.num_params != block_nparams {
+            fail ind_error(env, "InvalidInductive", d.name, "mutual inductive numParams mismatch")
+        }
+        if d.safety != block_safety {
+            fail ind_error(env, "InvalidInductive", d.name, "mutual inductive safety mismatch")
+        }
+
+        // Verify `all` is an exact duplicate-free bijection with block `inds`
+        let all_s = info.all_off.to_u64()
+        let all_e = all_s + info.all_len.to_u64()
+        let all_slice = env.decl_names_pool.view_of()[all_s..all_e]
+        if all_slice.len() != n_inds {
+            fail ind_error(env, "InvalidInductive", d.name, "all list length does not match block size")
+        }
+        ind_check_dup_u32s(env, all_slice, "InvalidInductive", d.name, "all entry")?
+        for ai in 0..n_inds {
+            if !ind_u32_slice_contains(ind_names.view_of(), all_slice[ai]) {
+                let bad = env.name_to_str(all_slice[ai])
+                fail ind_error(env, "InvalidInductive", d.name, "all list references $bad outside block")
+            }
+        }
+
+        // Verify `ctors` entries exist in this block, have matching `induct`, and consecutive `cidx`
+        let cs = info.ctors_off.to_u64()
+        let ce = cs + info.ctors_len.to_u64()
+        let cpos = 0u64
+        for cidx_iter in cs..ce {
+            let cname = env.decl_names_pool[cidx_iter]
+            // The constructors are usually listed in block order.
+            let pos = claimed_ctors
+            if pos >= ctor_names.len() || ctor_names[pos] != cname {
+                pos = 0
+                while pos < ctor_names.len() && ctor_names[pos] != cname {
+                    pos += 1
+                }
+            }
+            if pos == ctor_names.len() {
+                let cstr = env.name_to_str(cname)
+                fail ind_error(env, "InvalidCtor", d.name, "ctors list references $cstr not present in block")
+            }
+            if claimed[pos] {
+                let cstr = env.name_to_str(cname)
+                fail ind_error(env, "InvalidCtor", d.name, "constructor $cstr claimed by multiple inductive types or duplicated")
+            }
+            claimed[pos] = true
+            let c_decl_id = env.find_decl_id(cname)
+            if c_decl_id == NONE_U32 {
+                let cstr = env.name_to_str(cname)
+                fail ind_error(env, "InvalidCtor", d.name, "unknown constructor $cstr")
+            }
+            let c_decl = env.decls[c_decl_id.to_u64()]
+            if c_decl.kind != DECL_CTOR || c_decl.block_order != block_order {
+                let cstr = env.name_to_str(cname)
+                fail ind_error(env, "InvalidCtor", d.name, "constructor $cstr is not a same-block ctor")
+            }
+            let c_info = env.ctor_infos[c_decl.aux_idx.to_u64()]
+            if c_info.induct != d.name {
+                let dname = env.name_to_str(d.name)
+                fail ind_error(env, "InvalidCtor", cname, "induct field does not match declaring inductive $dname")
+            }
+            if c_info.cidx.to_u64() != cpos {
+                fail ind_error(env, "InvalidCtor", cname, "cidx mismatch (expected $cpos)")
+            }
+            if c_info.num_params != block_nparams {
+                let dname = env.name_to_str(d.name)
+                fail ind_error(env, "InvalidCtor", cname, "numParams does not match inductive $dname")
+            }
+            let c_lparams = decl_lparams_view(env, c_decl)
+            if !ind_u32_slices_eq(c_lparams, block_lparams) {
+                let dname = env.name_to_str(d.name)
+                fail ind_error(env, "UniverseMismatch", cname, "levelParams do not match inductive $dname")
+            }
+            if c_decl.safety != block_safety {
+                let dname = env.name_to_str(d.name)
+                fail ind_error(env, "InvalidCtor", cname, "safety does not match inductive $dname")
+            }
+            claimed_ctors += 1
+            cpos += 1
+        }
+    }
+
+    // Reject any orphan/extra constructor in the block not listed in its parent's `ctors`
+    if claimed_ctors != ctors.len() {
+        ci = 0
+        while ci < ctors.len() {
+            let c_decl = env.decls[ctors[ci].to_u64()]
+            if !claimed[ci] {
+                fail ind_error(env, "InvalidCtor", c_decl.name, "constructor in block is not listed in any inductive type's ctors")
+            }
+            ci += 1
+        }
+    }
+
+    // Phase 1: Validate inductive type declarations against strictly earlier blocks only
+    let prev_max = if block_order > 0 { block_order - 1 } else { 0 }
+    tc.reset(prev_max, block_lparams)
+
+    let param_fvars: Vec<u32> = []
+    let param_types: Vec<u32> = []
+    let ind_lvls = Vec.with_capacity<u32>(n_inds)
+
+    let empty_names: Vec<u32> = []
+    direct.start(block_order, ind_names.view_of(), block_lparams)
+    for ii in 0..n_inds {
+        let d = tc.window.decl(env, inds[ii])
+        let info = env.ind_infos[d.aux_idx.to_u64()]
+
+        if !direct.is_valid(tc.ls, env, d.type_expr, false) {
+            if direct.only { return false }
+            ind_validate_base_expr(mut tc.es, tc.ls, env, d.type_expr, block_lparams, d.name, "inductive type")?
+            ind_check_expr_refs(
+                tc.es,
+                tc.ls,
+                env,
+                d.type_expr,
+                block_order,
+                false,
+                empty_names.view_of(),
+                block_lparams,
+                d.name,
+                "inductive type",
+            )?
+        }
+        if !direct.only {
+            let ty_ty = tc.infer_type(env, d.type_expr, false)?
+            let _s = tc.ensure_sort(env, ty_ty)?
+        }
+
+        let res_lvl = direct.read_type(env, d.type_expr, block_nparams.to_u64(), info.num_indices.to_u64(), ii == 0)
+        if res_lvl == NONE_U32 {
+            if direct.only { return false }
+            if ii > 0 {
+                ind_open_params(mut tc, env, first_ind.type_expr, block_nparams.to_u64(), mut param_fvars, mut param_types)
+            }
+            let cur = d.type_expr
+            for pi in 0..block_nparams {
+                let wt = tc.whnf(env, cur)?
+                let wn = tc.es.get(env, wt)
+                if wn.tag != EXPR_FORALL {
+                    fail ind_error(env, "InvalidInductive", d.name, "inductive type telescope too short for params")
+                }
+                if ii == 0 {
+                    let fv_id = tc.push_local(wn.a, wn.b, NONE_U32)
+                    let fv = tc.es.mk_fvar(fv_id)
+                    param_fvars.push(fv)
+                    param_types.push(wn.b)
+                    cur = tc.es.instantiate_one(env, wn.c, fv)
+                } else {
+                    if wn.b != param_types[pi.to_u64()] {
+                        if !tc.is_def_eq(env, wn.b, param_types[pi.to_u64()])? {
+                            fail ind_error(env, "InvalidInductive", d.name, "mutual inductive parameter type mismatch")
+                        }
+                    }
+                    cur = tc.es.instantiate_one(env, wn.c, param_fvars[pi.to_u64()])
+                }
+            }
+
+            for idx_i in 0..info.num_indices {
+                let wt = tc.whnf(env, cur)?
+                let wn = tc.es.get(env, wt)
+                if wn.tag != EXPR_FORALL {
+                    fail ind_error(env, "InvalidInductive", d.name, "inductive type telescope too short for indices")
+                }
+                let fv_id = tc.push_local(wn.a, wn.b, NONE_U32)
+                let fv = tc.es.mk_fvar(fv_id)
+                cur = tc.es.instantiate_one(env, wn.c, fv)
+            }
+
+            res_lvl = tc.ensure_sort(env, cur)?
+        }
+        if ii > 0 {
+            let base_lvl = ind_lvls[0]
+            if !tc.ls.is_equiv(env, res_lvl, base_lvl) {
+                fail ind_error(env, "UniverseMismatch", d.name, "mutual inductive resulting universe mismatch")
+            }
+        }
+        ind_lvls.push(res_lvl)
+    }
+
+    // Phase 2: Validate all constructors in the block (allowing same-block DECL_IND only)
+    // Keep opened levels and parameter locals valid when making this block visible.
+    tc.max_block_order = block_order
+    let pos_state = PosState.new(ind_lvls[0])
+    for ii in 0..n_inds {
+        let ind_decl = env.decls[inds[ii].to_u64()]
+        let ind_info = env.ind_infos[ind_decl.aux_idx.to_u64()]
+        let ind_lvl = ind_lvls[ii]
+        let impredicative = if env.format_version == "3.2.0" {
+            ind_info.is_impredicative
+        } else { tc.ls.is_zero(env, ind_lvl) }
+        let cs = ind_info.ctors_off.to_u64()
+        let ce = cs + ind_info.ctors_len.to_u64()
+        for cidx_iter in cs..ce {
+            let cname = env.decl_names_pool[cidx_iter]
+            let c_decl_id = env.find_decl_id(cname)
+            let c_decl = tc.window.decl(env, c_decl_id)
+
+            let valid = direct.is_valid(tc.ls, env, c_decl.type_expr, true)
+            if !valid {
+                if direct.only { return false }
+                ind_validate_base_expr(mut tc.es, tc.ls, env, c_decl.type_expr, block_lparams, cname, "constructor type")?
+                ind_check_expr_refs(
+                    tc.es,
+                    tc.ls,
+                    env,
+                    c_decl.type_expr,
+                    block_order,
+                    true,
+                    ind_names.view_of(),
+                    block_lparams,
+                    cname,
+                    "constructor type",
+                )?
+            }
+            if !direct.only {
+                let c_ty_ty = tc.infer_type(env, c_decl.type_expr, false)?
+                let _cs = tc.ensure_sort(env, c_ty_ty)?
+            }
+
+            if !valid || !direct.accepts_ctor(mut tc, env, c_decl, ind_info, ind_lvl, impredicative, mut pos_state) {
+                if direct.only { return false }
+                ind_open_params(mut tc, env, first_ind.type_expr, block_nparams.to_u64(), mut param_fvars, mut param_types)
+                ind_check_ctor_with_ind(
+                    mut tc,
+                    env,
+                    c_decl,
+                    ind_decl,
+                    ind_info,
+                    param_fvars.view_of(),
+                    param_types.view_of(),
+                    ind_lvl,
+                    impredicative,
+                    ind_names.view_of(),
+                    block_lparams,
+                    cname,
+                    mut pos_state,
+                )?
+            }
+        }
+    }
+
+    // Validate the features which reduction and projection inference rely on.
+    for ii in 0..n_inds {
+        let ind_decl = env.decls[inds[ii].to_u64()]
+        let ind_info = env.ind_infos[ind_decl.aux_idx.to_u64()]
+        if ind_info.is_rec != pos_state.is_rec {
+            fail ind_error(env, "InvalidInductive", ind_decl.name, "declared isRec flag does not match derived value")
+        }
+        if env.format_version == "3.2.0" {
+            let lvl = ind_lvls[ii]
+            if ind_info.is_impredicative != first_info.is_impredicative || ind_info.has_large_elim != first_info.has_large_elim {
+                fail ind_error(env, "InvalidInductive", ind_decl.name, "inconsistent elimination flags across mutual inductives")
+            }
+            if ind_info.is_impredicative && !tc.ls.is_zero(env, lvl) {
+                fail ind_error(env, "InvalidInductive", ind_decl.name, "impredicative inductive must always be in Prop")
+            }
+            if ind_info.has_projections && (ind_info.ctors_len != 1 || ind_info.num_indices != 0 || ind_info.is_impredicative) {
+                fail ind_error(env, "InvalidInductive", ind_decl.name, "invalid projection flag")
+            }
+            if ind_info.has_eta && (!ind_info.has_projections || pos_state.is_rec) {
+                fail ind_error(env, "InvalidInductive", ind_decl.name, "invalid eta flag")
+            }
+            if ind_info.is_k {
+                if n_inds != 1 || !tc.ls.is_zero(env, lvl) || ind_info.ctors_len != 1 {
+                    fail ind_error(env, "InvalidInductive", ind_decl.name, "K requires a single constructor in Prop")
+                }
+                let ctor_id = env.find_decl_id(env.decl_names_pool[ind_info.ctors_off.to_u64()])
+                if env.ctor_infos[env.decls[ctor_id.to_u64()].aux_idx.to_u64()].num_fields != 0 {
+                    fail ind_error(env, "InvalidInductive", ind_decl.name, "K requires a constructor without fields")
+                }
+            }
+            if ind_info.has_large_elim {
+                let singleton = ind_info.ctors_len == 0 || ind_info.has_eta || ind_info.is_k
+                if ind_info.is_impredicative || (!tc.ls.is_nonzero(env, lvl) && (n_inds != 1 || !singleton)) {
+                    fail ind_error(env, "InvalidInductive", ind_decl.name, "invalid large elimination for a possible proposition")
+                }
+            }
+        } else if ind_info.is_reflexive != pos_state.is_reflexive {
+            fail ind_error(env, "InvalidInductive", ind_decl.name, "declared isReflexive flag does not match derived value")
+        }
+    }
+    true
+}
+
+pub fn validate_inductives(env: Env) needs { Pages } fails { KernelError } {
+    let n_starts = env.ind_block_starts.len()
+    let n_ends = env.ind_block_ends.len()
+    if n_starts != n_ends {
+        fail KernelError.make("InvalidInductive", "ind_block_starts and ind_block_ends length mismatch")
+    }
+
+    let n_decls = env.decls.len()
+    let covered = Vec.with_capacity<bool>(n_decls)
+    for k in 0..n_decls {
+        covered.push(false)
+    }
+
+    let tc = TypeChecker.new(env)
+    tc.window = Window.new(env)
+    let direct = IndDirect.new(false)
+    let prev_end: u64 = 0
+    for b in 0..n_starts {
+        let b_start = env.ind_block_starts[b].to_u64()
+        let b_end = env.ind_block_ends[b].to_u64()
+        if b_start < prev_end || b_start >= b_end || b_end > n_decls {
+            fail KernelError.make("InvalidInductive", "invalid or overlapping inductive block bounds")
+        }
+        for ci in b_start..b_end {
+            covered[ci] = true
+        }
+        let _ = validate_single_ind_block(mut tc, mut direct, env, b_start, b_end)?
+        prev_end = b_end
+    }
+
+    // Ensure that no type, constructor or recursor exists outside all recorded inductive blocks
+    for di in 0..n_decls {
+        let d = env.decls[di]
+        if (d.kind == DECL_IND || d.kind == DECL_CTOR || d.kind == DECL_REC) && !covered[di] {
+            fail ind_error(env, "InvalidInductive", d.name, "inductive type, constructor or recursor outside any inductive block")
+        }
+    }
+}

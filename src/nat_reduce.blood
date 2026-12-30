@@ -1,0 +1,400 @@
+namespace leaner
+
+const MAX_U64: u64 = 18_446_744_073_709_551_615
+const MAX_U32_U64: u64 = 4_294_967_295
+// `grind` proves ring identities by shifts of a few million bits.
+const MAX_SHIFT_BITS: u64 = 16_777_216
+
+// `big` counts if `is_big`, and is above MAX_U64 then: only from_u64 and from_big make these.
+pub struct NatVal {
+    pub is_big: bool,
+    pub small: u64,
+    pub big: std.bigint.BigInt,
+}
+
+pub fn NatVal.from_u64(v: u64) -> NatVal {
+    NatVal {
+        is_big: false,
+        small: v,
+        big: std.bigint.BigInt.zero(),
+    }
+}
+
+pub fn NatVal.from_big(move b: std.bigint.BigInt) -> NatVal {
+    try { NatVal.from_u64(b.to_u64_checked()?) } catch { std.Overflow { .. } => NatVal { is_big: true, small: 0, big: move b } }
+}
+
+pub fn NatVal.to_big(v: NatVal) -> std.bigint.BigInt {
+    if v.is_big {
+        v.big.clone()
+    } else {
+        std.bigint.BigInt.from_u64(v.small)
+    }
+}
+
+pub fn NatVal.eq(a: NatVal, b: NatVal) -> bool {
+    if a.is_big && b.is_big { a.big == b.big } else { a.is_big == b.is_big && a.small == b.small }
+}
+
+pub fn NatVal.le(a: NatVal, b: NatVal) -> bool {
+    if a.is_big && b.is_big { a.big <= b.big } else { !a.is_big && (b.is_big || a.small <= b.small) }
+}
+
+const BIG_ADD: u8 = 0
+const BIG_SUB: u8 = 1
+const BIG_MUL: u8 = 2
+const BIG_DIV: u8 = 3
+const BIG_MOD: u8 = 4
+const BIG_AND: u8 = 5
+const BIG_OR: u8 = 6
+const BIG_XOR: u8 = 7
+
+// The operation `op` on two numbers of any size. Numbers of millions of digits come up,
+// so this copies neither of them.
+fn NatVal.big_op(a: NatVal, op: u8, b: NatVal) -> std.bigint.BigInt {
+    if a.is_big && b.is_big { return apply_big(op, a.big, b.big) }
+    if a.is_big { return apply_big(op, a.big, std.bigint.BigInt.from_u64(b.small)) }
+    let x = std.bigint.BigInt.from_u64(a.small)
+    if b.is_big { return apply_big(op, x, b.big) }
+    apply_big(op, x, std.bigint.BigInt.from_u64(b.small))
+}
+
+// `y` is not 0 for BIG_DIV and BIG_MOD, and not above `x` for BIG_SUB.
+fn apply_big(op: u8, x: std.bigint.BigInt, y: std.bigint.BigInt) -> std.bigint.BigInt {
+    if op == BIG_ADD {
+        std.bigint.BigInt.add(x, y)
+    } else if op == BIG_SUB {
+        std.bigint.BigInt.sub(x, y)
+    } else if op == BIG_MUL {
+        std.bigint.BigInt.mul(x, y)
+    } else if op == BIG_DIV {
+        try { std.bigint.BigInt.div(x, y)? } catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+    } else if op == BIG_MOD {
+        try { std.bigint.BigInt.rem(x, y)? } catch { std.DivByZero { .. } => x.clone() }
+    } else if op == BIG_AND {
+        std.bigint.BigInt.bit_and(x, y)
+    } else if op == BIG_OR {
+        std.bigint.BigInt.bit_or(x, y)
+    } else {
+        assert(op == BIG_XOR)
+        std.bigint.BigInt.bit_xor(x, y)
+    }
+}
+
+fn NatVal.bit_len(v: NatVal) -> u64 {
+    if v.is_big { v.big.bit_len() } else { 64 - v.small.leading_zeros() }
+}
+
+pub fn NatVal.add(a: NatVal, b: NatVal) -> NatVal {
+    if !a.is_big && !b.is_big && a.small <= MAX_U64 - b.small {
+        return NatVal.from_u64(a.small + b.small)
+    }
+    NatVal.from_big(a.big_op(BIG_ADD, b))
+}
+
+// Whether a ^ b > k follows from the sizes alone: a >= 2 ^ m gives
+// a ^ b >= 2 ^ (m * b), and k < 2 ^ bits. False proves nothing.
+pub fn nat_pow_exceeds(a: NatVal, b: NatVal, k: NatVal) -> bool {
+    if nat_is_zero(a) || nat_is_one(a) { return false }
+    let m = a.bit_len() - 1
+    let bits = k.bit_len()
+    // m * b >= bits, without overflow
+    b.is_big || b.small >= bits / m + (if bits % m == 0 { 0 } else { 1 })
+}
+
+fn nat_is_zero(v: NatVal) -> bool { !v.is_big && v.small == 0 }
+
+fn nat_is_one(v: NatVal) -> bool { !v.is_big && v.small == 1 }
+
+// `base` is not 0, and so `cur`, which is squared only if that fits, is never 0 either.
+fn try_pow_u64(base: u64, exp: u64) -> Option<u64> {
+    let res: u64 = 1
+    let cur: u64 = base
+    let e: u64 = exp
+    while e > 0 {
+        if (e & 1) != 0 {
+            if res > MAX_U64 / cur {
+                return .None
+            }
+            res *= cur
+        }
+        e >>= 1
+        if e > 0 {
+            if cur > MAX_U64 / cur {
+                return .None
+            }
+            cur *= cur
+        }
+    }
+    .Some(res)
+}
+
+pub fn try_expr_to_nat(es: ExprStore, env: Env, e: u32) -> Option<NatVal> {
+    let cur = e
+    let succs = 0 // fewer than there are ids of expressions
+    loop {
+        let n = es.get(env, cur)
+        if n.tag == EXPR_LIT_NAT_SMALL {
+            return .Some(NatVal.add(NatVal.from_u64(unpack_u64(n.a, n.b)), NatVal.from_u64(succs)))
+        } else if n.tag == EXPR_LIT_NAT_BIG {
+            let base = NatVal.from_big(es.lit_big_nat_clone(env, cur))
+            // Most have no successor around them, and a sum would copy the number again.
+            return .Some(if succs == 0 { move base } else { NatVal.add(base, NatVal.from_u64(succs)) })
+        } else if n.tag == EXPR_CONST {
+            if env.known.nat_zero != NONE_U32 && n.a == env.known.nat_zero && n.c == 0 { return .Some(NatVal.from_u64(succs)) }
+            return .None
+        } else if n.tag != EXPR_APP {
+            return .None
+        }
+        let f = es.get(env, n.a)
+        if f.tag != EXPR_CONST || env.known.nat_succ == NONE_U32 || f.a != env.known.nat_succ || f.c != 0 { return .None }
+        succs += 1
+        cur = n.b
+    }
+}
+
+pub fn nat_to_expr(mut es: ExprStore, move v: NatVal) -> u32 {
+    if !v.is_big {
+        es.mk_lit_nat_u64(v.small)
+    } else {
+        es.mk_lit_nat_big(move v.big)
+    }
+}
+
+// `Nat.zero`, or `Nat.succ` of the literal before `e`. An EXPR_LIT_NAT_BIG is above MAX_U64.
+pub fn nat_lit_to_ctor(mut es: ExprStore, ls: LevelStore, env: Env, e: u32) -> Option<u32> {
+    let n = es.get(env, e)
+    let small = n.tag == EXPR_LIT_NAT_SMALL
+    if !small && n.tag != EXPR_LIT_NAT_BIG { return .None }
+    let v = if small { unpack_u64(n.a, n.b) } else { 0 }
+    let zero = small && v == 0
+    let name = if zero { env.known.nat_zero } else { env.known.nat_succ }
+    if name == NONE_U32 { return .None }
+    let empty_us: [u32; 0] = []
+    let ctor = es.mk_const(ls, env, name, empty_us)
+    if zero { return .Some(ctor) }
+    let pred = if small { es.mk_lit_nat_u64(v - 1) } else {
+        nat_to_expr(mut es, NatVal.from_big(std.bigint.BigInt.sub(es.lit_big_nat_clone(env, e), std.bigint.BigInt.one())))
+    }
+    .Some(es.mk_app(env, ctor, pred))
+}
+
+pub fn reduce_nat_succ(mut es: ExprStore, env: Env, arg: u32) -> Option<u32> {
+    let n = es.get(env, arg)
+    if n.tag != EXPR_LIT_NAT_SMALL && n.tag != EXPR_LIT_NAT_BIG { return .None }
+    let v = if n.tag == EXPR_LIT_NAT_SMALL { NatVal.from_u64(unpack_u64(n.a, n.b)) } else { NatVal.from_big(es.lit_big_nat_clone(env, arg)) }
+    .Some(nat_to_expr(mut es, NatVal.add(v, NatVal.from_u64(1))))
+}
+
+pub fn is_kernel_nat_binary_op(env: Env, name_id: u32) -> bool {
+    if name_id == NONE_U32 {
+        return false
+    }
+    let k = env.known
+    name_id == k.nat_add
+        || name_id == k.nat_sub
+        || name_id == k.nat_mul
+        || name_id == k.nat_pow
+        || name_id == k.nat_gcd
+        || name_id == k.nat_mod
+        || name_id == k.nat_div
+        || name_id == k.nat_beq
+        || name_id == k.nat_ble
+        || name_id == k.nat_land
+        || name_id == k.nat_lor
+        || name_id == k.nat_xor
+        || name_id == k.nat_shift_left
+        || name_id == k.nat_shift_right
+}
+
+pub fn reduce_nat_binary(mut es: ExprStore, ls: LevelStore, env: Env, fn_name: u32, a: NatVal, b: NatVal) -> Option<u32> {
+    if fn_name == NONE_U32 {
+        return .None
+    }
+    let k = env.known
+    if fn_name == k.nat_add {
+        return .Some(nat_to_expr(mut es, NatVal.add(a, b)))
+    } else if fn_name == k.nat_sub {
+        if !a.is_big && !b.is_big {
+            let v = if a.small <= b.small { 0 } else { a.small - b.small }
+            return .Some(es.mk_lit_nat_u64(v))
+        }
+        if NatVal.le(a, b) {
+            return .Some(es.mk_lit_nat_u64(0))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_SUB, b))))
+    } else if fn_name == k.nat_mul {
+        if !a.is_big && !b.is_big && (b.small == 0 || a.small <= MAX_U64 / b.small) {
+            return .Some(es.mk_lit_nat_u64(a.small * b.small))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_MUL, b))))
+    } else if fn_name == k.nat_pow {
+        if nat_is_zero(b) {
+            return .Some(es.mk_lit_nat_u64(1))
+        }
+        if nat_is_zero(a) {
+            return .Some(es.mk_lit_nat_u64(0))
+        }
+        if nat_is_one(a) {
+            return .Some(es.mk_lit_nat_u64(1))
+        }
+        if nat_is_one(b) {
+            return .Some(nat_to_expr(mut es, a.clone()))
+        }
+        if b.is_big || b.small > MAX_U32_U64 {
+            return .None
+        }
+        if !a.is_big {
+            if try_pow_u64(a.small, b.small) is .Some(v) { return .Some(es.mk_lit_nat_u64(v)) }
+        }
+        let exp_u32 = b.small.to_u32()
+        let base_big = a.to_big()
+        let bl = base_big.bit_len()
+        let max_bits = std.bigint.MAX_LIMBS * 64
+        // The base is 2 or more here.
+        if bl <= max_bits && exp_u32.to_u64() <= max_bits / bl {
+            return .Some(nat_to_expr(mut es, NatVal.from_big(std.bigint.BigInt.pow(base_big, exp_u32))))
+        }
+        return .None
+    } else if fn_name == k.nat_gcd {
+        if !a.is_big && !b.is_big {
+            let x = a.small
+            let y = b.small
+            while y != 0 {
+                let t = x % y
+                x = y
+                y = t
+            }
+            return .Some(es.mk_lit_nat_u64(x))
+        }
+        let x = a.to_big()
+        let y = b.to_big()
+        while !y.is_zero() {
+            let t = try { std.bigint.BigInt.rem(x, y)? } catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+            x = move y
+            y = move t
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(move x)))
+    } else if fn_name == k.nat_mod {
+        if nat_is_zero(b) {
+            return .Some(nat_to_expr(mut es, a.clone()))
+        }
+        if !a.is_big && !b.is_big {
+            return .Some(es.mk_lit_nat_u64(a.small % b.small))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_MOD, b))))
+    } else if fn_name == k.nat_div {
+        if nat_is_zero(b) {
+            return .Some(es.mk_lit_nat_u64(0))
+        }
+        if !a.is_big && !b.is_big {
+            return .Some(es.mk_lit_nat_u64(a.small / b.small))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_DIV, b))))
+    } else if fn_name == k.nat_beq {
+        if k.bool_true == NONE_U32 || k.bool_false == NONE_U32 {
+            return .None
+        }
+        let empty_us: [u32; 0] = []
+        let name = if NatVal.eq(a, b) { k.bool_true } else { k.bool_false }
+        return .Some(es.mk_const(ls, env, name, empty_us))
+    } else if fn_name == k.nat_ble {
+        if k.bool_true == NONE_U32 || k.bool_false == NONE_U32 {
+            return .None
+        }
+        let empty_us: [u32; 0] = []
+        let name = if NatVal.le(a, b) { k.bool_true } else { k.bool_false }
+        return .Some(es.mk_const(ls, env, name, empty_us))
+    } else if fn_name == k.nat_land {
+        if !a.is_big && !b.is_big {
+            return .Some(es.mk_lit_nat_u64(a.small & b.small))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_AND, b))))
+    } else if fn_name == k.nat_lor {
+        if !a.is_big && !b.is_big {
+            return .Some(es.mk_lit_nat_u64(a.small | b.small))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_OR, b))))
+    } else if fn_name == k.nat_xor {
+        if !a.is_big && !b.is_big {
+            return .Some(es.mk_lit_nat_u64(a.small ^ b.small))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(a.big_op(BIG_XOR, b))))
+    } else if fn_name == k.nat_shift_left {
+        if nat_is_zero(a) {
+            return .Some(es.mk_lit_nat_u64(0))
+        }
+        if nat_is_zero(b) {
+            return .Some(nat_to_expr(mut es, a.clone()))
+        }
+        if b.is_big || b.small > MAX_SHIFT_BITS {
+            return .None
+        }
+        let bits = b.small
+        if !a.is_big && bits < 64 && (a.small >> (64 - bits)) == 0 {
+            return .Some(es.mk_lit_nat_u64(a.small << bits))
+        }
+        // Neither of them is 0 here.
+        let max_bits = std.bigint.MAX_LIMBS * 64
+        if bits <= max_bits && a.bit_len() <= max_bits - bits {
+            let shifted = if a.is_big { std.bigint.BigInt.shl(a.big, bits) } else { std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(a.small), bits) }
+            return .Some(nat_to_expr(mut es, NatVal.from_big(move shifted)))
+        }
+        return .None
+    } else if fn_name == k.nat_shift_right {
+        if !a.is_big {
+            if b.is_big || b.small >= 64 {
+                return .Some(es.mk_lit_nat_u64(0))
+            }
+            return .Some(es.mk_lit_nat_u64(a.small >> b.small))
+        }
+        if b.is_big {
+            return .Some(es.mk_lit_nat_u64(0))
+        }
+        if b.small >= a.bit_len() {
+            return .Some(es.mk_lit_nat_u64(0))
+        }
+        return .Some(nat_to_expr(mut es, NatVal.from_big(std.bigint.BigInt.shr(a.big, b.small))))
+    }
+    .None
+}
+
+pub fn string_lit_to_ctor(mut es: ExprStore, ls: LevelStore, env: Env, e: u32) -> Option<u32> {
+    if es.get(env, e).tag != EXPR_LIT_STR {
+        return .None
+    }
+    let k = env.known
+    if k.string_of_list == NONE_U32
+        || k.char_ty == NONE_U32
+        || k.char_of_nat == NONE_U32
+        || k.list_nil == NONE_U32
+        || k.list_cons == NONE_U32
+    {
+        return .None
+    }
+    let s = es.lit_str_clone(env, e)
+    let cps: Vec<u64> = []
+    for c in s.chars() {
+        cps.push(c.to_u64())
+    }
+    let empty_us: [u32; 0] = []
+    let zero_us: [u32; 1] = [LevelStore.mk_zero()]
+    let char_ty_e = es.mk_const(ls, env, k.char_ty, empty_us)
+    let nil_e = es.mk_const(ls, env, k.list_nil, zero_us)
+    let acc = es.mk_app(env, nil_e, char_ty_e)
+    if !cps.is_empty() {
+        let cons_e = es.mk_const(ls, env, k.list_cons, zero_us)
+        let cons_char_e = es.mk_app(env, cons_e, char_ty_e)
+        let char_of_nat_e = es.mk_const(ls, env, k.char_of_nat, empty_us)
+        let i = cps.len()
+        while i > 0 {
+            i -= 1
+            let cp_lit = es.mk_lit_nat_u64(cps[i])
+            let ch = es.mk_app(env, char_of_nat_e, cp_lit)
+            let cons_ch = es.mk_app(env, cons_char_e, ch)
+            acc = es.mk_app(env, cons_ch, acc)
+        }
+    }
+    let of_list_e = es.mk_const(ls, env, k.string_of_list, empty_us)
+    .Some(es.mk_app(env, of_list_e, acc))
+}

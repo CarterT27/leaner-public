@@ -1,0 +1,680 @@
+namespace leaner
+
+// Reads a file with several threads. parser.blood says what a file means and what is
+// wrong with one. Nothing here ever reports an error: whatever is out of the ordinary
+// makes load_parallel give up, and then the caller has the one reader go through the
+// file from the start. So this has to accept only what that one accepts, and make the
+// same environment of it, but need not accept all of that.
+//
+// 1. The first lines go to the usual reader. The rest of the file is divided into
+//    pieces, and each worker takes the next piece (read_piece). It uses the readers of
+//    parser.blood for the common lines. They compare every id with the one that is
+//    due. The first one in a piece is taken on trust, and what a piece uses that must
+//    come from before it is noted down. Lines of any other kind are kept as text.
+// 2. join_piece goes through the pieces in order, without the expressions. It checks
+//    that each begins where the last one ended, adds names and declarations, and has
+//    parse_line read the lines that were kept.
+// 3. The workers check that no name is there twice.
+//
+// Of the expressions there are only the lines then. What index_expr would find out about
+// one is found out when it is made, see regions.blood.
+
+// Ids have to fit into 28 bits, and are below FAST_MAX_ID anyway.
+const NODE_ID: u64 = 0xfffffff
+
+const HEAD_BYTES: u64 = 65_536
+const MIN_HEAD_BYTES: u64 = 2048
+const PIECE_BYTES: u64 = 2_097_152
+// Reading a smaller file takes a few milliseconds.
+const PARALLEL_MIN_BYTES: u64 = 8_388_608
+// Whether to make all expressions, or only what each region needs (see regions.blood). The
+// last is for tests, see Regions.place.
+@derive(Copy, std.Eq)
+pub enum LoadHow { Whole, ByRegion, Poison }
+
+// More than any line of the usual kinds has, so that most often one read will do.
+const LINE_SPARE: u64 = 65_536
+const PIECE_FRONT: u64 = 32
+const NOT_THERE: u64 = 0xffffffffffffffff
+
+const REST_EXPR: u8 = 0
+const REST_NAME: u8 = 1
+const REST_LEVEL: u8 = 2
+const REST_DECL: u8 = 3
+
+// A line that is left to parse_line, and what comes before it in its piece.
+@derive(Copy)
+struct RestLine {
+    kind: u8,
+    from: u64,
+    to: u64,
+    exprs: u64, // the id that is due
+    names: u64, // names, not counting such lines
+    decls: u64, // declarations, not counting such lines
+}
+
+struct Piece {
+    first: u64, // id of the first expression, or NOT_THERE
+    after: u64, // the id that is due after the last one
+    first_name: u64, // the same for names
+    max_name: u64, // the last name used, if the piece defines none
+    names: Vec<NameNode>,
+    strs: Vec<str>,
+    nums: Vec<u64>,
+    notes: PartNotes,
+    decls: Vec<DeclEntry>,
+    lparams: Vec<u32>,
+    us: Vec<u32>,
+    lines: Vec<RestLine>,
+    text: std.bytes.Bytes,
+}
+
+// Puts what the line says about expression `id` into the table. False if one of its parts
+// does not come before it, or a number is too large.
+@overflow(wrap)
+@inline(always)
+fn store_node(lines: Lines, mut room: LineRoom, id: u64, e: ExprNode) -> bool {
+    if id >= lines.short.len() { return false }
+    let a = e.a.to_u64()
+    let b = e.b.to_u64()
+    let c = e.c.to_u64()
+    let d = 0u64
+    let flags = 0u64
+    if e.tag == EXPR_APP {
+        if a >= id || b >= id { return false }
+        c = 0
+    } else if e.tag == EXPR_LAM || e.tag == EXPR_FORALL {
+        if b >= id || c >= id { return false }
+        flags = (e.flags & BI_MASK).to_u64()
+    } else if e.tag == EXPR_LET {
+        d = e.d.to_u64()
+        if b >= id || c >= id || d >= id { return false }
+        flags = (e.flags & FLAG_NONDEP).to_u64()
+    } else if e.tag == EXPR_PROJ {
+        if c >= id { return false }
+    } else if e.tag == EXPR_BVAR || e.tag == EXPR_LIT_NAT_SMALL {
+        // The only ones where `a` is any number.
+        d = a >> 28
+        a &= NODE_ID
+        c = 0
+    }
+    if a > NODE_ID || c > NODE_ID || d > NODE_ID { return false }
+    let l = Line.of(e.tag, a, b, c, d, flags)
+    lines.set(mut room, id, l.line, l.more)
+}
+
+@inline(always)
+fn node_tag(line: u64) -> u8 { (line & 15).to_u8() }
+
+@inline(always)
+fn node_a(line: u64) -> u64 { (line >> 4) & NODE_ID }
+
+// ---------------------------------------------------------------------------
+// 1. Reading a piece
+
+@overflow(wrap)
+@inline(always)
+fn find_nl(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 32 <= d.len() {
+        let m = std.simd.boolx32.bitmask(load32(d, at) == std.simd.u8x32.splat('\n'))
+        if m != 0 { return at + m.trailing_zeros().to_u64() }
+        at += 32
+    }
+    while at < d.len() {
+        if d[at] == '\n' { return at }
+        at += 1
+    }
+    NOT_THERE
+}
+
+// The number at `from`, or NOT_THERE. Whether it is written as it should be is checked
+// elsewhere.
+@overflow(wrap)
+fn plain_number(d: [u8], from: u64) -> u64 {
+    let v = 0u64
+    let i = from
+    while i < d.len() && i < from + 10 && d[i] >= '0' && d[i] <= '9' {
+        v = v * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == from { NOT_THERE } else { v }
+}
+
+@inline(always)
+fn starts_with(d: [u8], at: u64, text: [u8]) -> bool {
+    at <= d.len() && text.len() <= d.len() - at && std.bytes.eq(d[at..at + text.len()], text)
+}
+
+// Whether the line at `at` is that of an expression, judging by its first key.
+fn begins_expr(d: [u8], at: u64) -> bool {
+    starts_with(d, at, b"{\"app\":") || starts_with(d, at, b"{\"ie\":") || starts_with(d, at, b"{\"forallE\":")
+        || starts_with(d, at, b"{\"const\":") || starts_with(d, at, b"{\"bvar\":")
+}
+
+// The id of the expression on the line from `at` to `to`.
+fn own_id(d: [u8], at: u64, to: u64) -> u64 {
+    if starts_with(d, at, b"{\"ie\":") { return plain_number(d, at + 6) }
+    let i = to
+    let least = if to - at > 20 { to - 20 } else { at }
+    while i > least {
+        i -= 1
+        if d[i] == '"' { return plain_number(d, i + 2) }
+    }
+    NOT_THERE
+}
+
+// The ids of the first expression and the first name in d[from..to].
+fn first_ids(d: [u8], from: u64, to: u64) -> (u64, u64) {
+    let expr = NOT_THERE
+    let name = NOT_THERE
+    let at = from
+    while at < to && (expr == NOT_THERE || name == NOT_THERE) {
+        let end = find_nl(d, at)
+        if end >= to { break }
+        if name == NOT_THERE && starts_with(d, at, b"{\"in\":") {
+            name = plain_number(d, at + 6)
+        } else if expr == NOT_THERE && begins_expr(d, at) {
+            expr = own_id(d, at, end)
+        }
+        at = end + 1
+    }
+    (expr, name)
+}
+
+// Puts the expressions read since the last time into the table.
+@overflow(wrap)
+@inline(never)
+fn store_new(env: Env, table: Lines, mut sc: Scratch, mut max_name: u64) -> bool {
+    let xs = env.base_exprs.view_of()
+    let i = sc.next.done
+    if (sc.base + sc.next.id) >> 6 >= sc.room.word + USE_WORDS { sc.room.collect_uses(table, sc.base + i) }
+    while i < sc.next.id && i < xs.len() {
+        let e = xs[i]
+        if (e.tag == EXPR_LAM || e.tag == EXPR_FORALL || e.tag == EXPR_LET || e.tag == EXPR_CONST || e.tag == EXPR_PROJ)
+            && e.a.to_u64() > max_name { max_name = e.a.to_u64() }
+        if !store_node(table, mut sc.room, sc.base + i, e) { return false }
+        i += 1
+    }
+    if i != sc.next.id { return false }
+    if i >= 4096 {
+        // Begins anew at the start of base_exprs.
+        sc.base += i - 1
+        sc.next.id = 1
+        sc.next.end = 0
+    }
+    sc.next.done = sc.next.id
+    true
+}
+
+// Reads the lines d[from..to], after which there is room for FAST_WINDOW more bytes.
+@overflow(wrap)
+fn read_piece(mut env: Env, d: [u8], from: u64, to: u64, table: Lines, mut sc: Scratch) -> Option<Piece> {
+    let (first, first_name) = first_ids(d, from, to)
+    if d.len() < FAST_WINDOW + 18 || to > d.len() - FAST_WINDOW || from < 18 { return .None }
+    // Without an expression all declarations are checked by join_piece.
+    let start = if first == NOT_THERE { FAST_MAX_ID } else { first }
+    if start == 0 || start > FAST_MAX_ID { return .None }
+    if sc.shapes.width == 0 { sc.shapes.build(2) }
+    sc.mode = READ_PART
+    sc.has_meta = true
+    sc.base = start - 1
+    sc.room.collect_uses(table, start)
+    sc.next.id = 1
+    sc.next.done = 1
+    sc.next.end = 0
+    sc.next.at = from - 18
+    sc.part.levels = 0
+    sc.part.need_levels = 0
+    sc.defined_names.dense_len = if first_name == NOT_THERE { NONE_U32.to_u64() } else { first_name }
+    sc.defined_levels.dense_len = NONE_U32.to_u64()
+    let lines: Vec<RestLine> = []
+    let text = std.bytes.Bytes.new()
+    let max_name = 0u64
+    while sc.next.at + 18 < to {
+        let at = sc.next.at
+        let w = d[at + 18..at + 82]
+        let kind = w[2]
+        let rest = REST_EXPR
+        if kind == 'i' && w[3] == 'n' && w[4] == '"' {
+            if name_line(mut env, d, mut sc) { continue }
+            rest = REST_NAME
+        } else if kind == 't' || kind == 'd' {
+            if if kind == 't' { thm_line(mut env, d, mut sc, 0) } else { def_line(mut env, d, mut sc, 0) } {
+                let e = env.decls[env.decls.len() - 1]
+                if e.name.to_u64() > max_name { max_name = e.name.to_u64() }
+                for u in env.decl_lparams_pool.view_of()[e.lparams_off.to_u64()..] {
+                    if u.to_u64() > max_name { max_name = u.to_u64() }
+                }
+                continue
+            }
+            rest = REST_DECL
+        } else if begins_expr(d, at + 18) {
+            let ready = true
+            if sc.next.id >= sc.next.end {
+                if !store_new(env, table, mut sc, mut max_name) { return .None }
+                ready = next_ids(mut env, mut sc)
+            }
+            if ready {
+                if kind == 'c' || kind == 'b' {
+                    if if kind == 'c' { const_line(mut env, d, mut sc) } else { bvar_line(mut env, d, mut sc) } { continue }
+                } else {
+                    let c = w[(sc.shapes.width & 15) + 9]
+                    if kind == 'i' && c != 'a' {
+                        if if c == 'r' { proj_line(mut env, d, mut sc) } else { let_line(mut env, d, mut sc) } { continue }
+                    } else {
+                        let xs = env.base_exprs.items.slice_mut(0, env.base_exprs.len())
+                        expr_run(d, sc.shapes.tab.view_of(), sc.shapes, mut xs, dense_len(sc.defined_names), mut sc.next)
+                        if sc.next.at != at { continue }
+                    }
+                }
+            }
+        } else if starts_with(d, at + 18, b"{\"il\":") {
+            rest = REST_LEVEL
+        } else {
+            // One of the other declarations, or parse_line is going to find an error.
+            rest = REST_DECL
+        }
+        let end = find_nl(d, at + 18)
+        if end >= to { return .None }
+        if !store_new(env, table, mut sc, mut max_name) { return .None }
+        lines.push(RestLine {
+            kind: rest,
+            from: text.len(),
+            to: text.len() + (end - (at + 18)),
+            exprs: sc.base + sc.next.id,
+            names: env.names.len(),
+            decls: env.decls.len(),
+        })
+        text.push_bytes(d[at + 18..end])
+        sc.next.at = end + 1 - 18
+        if rest == REST_EXPR {
+            // Its place is filled later.
+            sc.base += 1
+            sc.next.end = 0
+        } else if rest == REST_NAME {
+            sc.defined_names.dense_len += 1
+        } else if rest == REST_LEVEL {
+            sc.part.levels += 1
+        }
+    }
+    if sc.next.at + 18 != to || !store_new(env, table, mut sc, mut max_name) { return .None }
+    sc.room.give_uses(table)
+    .Some(Piece {
+        first,
+        after: sc.base + sc.next.id,
+        first_name,
+        max_name,
+        names: std.mem.replace(mut env.names, []),
+        strs: std.mem.replace(mut env.name_strs, []),
+        nums: std.mem.replace(mut env.name_nums, []),
+        notes: std.mem.replace(mut sc.part, PartNotes { hashes: [], known: [], levels: 0, need_levels: 0 }),
+        decls: std.mem.replace(mut env.decls, []),
+        lparams: std.mem.replace(mut env.decl_lparams_pool, []),
+        us: std.mem.replace(mut env.base_us_pool, []),
+        lines: move lines,
+        text: move text,
+    })
+}
+
+// Where the lines are that begin in a piece of the file from `from` to `to`. They are
+// read into `buf`, with room before and after them.
+fn fetch_piece(fd: std.os.Fd, size: u64, from: u64, to: u64, mut buf: std.bytes.Bytes) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    buf.clear()
+    buf.resize(PIECE_FRONT, '\n')
+    // The byte before is the end of a line if one begins right here.
+    let at = from - 1
+    let want = to - at + LINE_SPARE
+    let first = NOT_THERE
+    loop {
+        if want > size - at { want = size - at }
+        let have = buf.len() - PIECE_FRONT
+        let got = try { std.sys.Fs.read_at(fd, at + have, want - have, mut buf)? } catch { std.sys.IoError { .. } => { return .None } }
+        if got != want - have { return .None }
+        if at + want == size && buf.byte(buf.len() - 1) != '\n' { buf.push_byte('\n') }
+        if first == NOT_THERE { first = find_nl(buf.view_of(), PIECE_FRONT) }
+        if first != NOT_THERE {
+            let begin = first + 1
+            // Where the first line begins that is not in this piece any more.
+            let last = if to >= size { buf.len() - 1 } else { find_nl(buf.view_of(), PIECE_FRONT + (to - 1 - at)) }
+            if last != NOT_THERE {
+                buf.truncate(last + 1)
+                buf.resize(last + 1 + FAST_WINDOW + 64, '\n')
+                return .Some((if begin < last + 1 { begin } else { last + 1 }, last + 1))
+            }
+        }
+        if at + want == size { return .None }
+        want *= 2
+    }
+}
+
+fn read_pieces(
+    fd: std.os.Fd, size: u64, start: u64, piece_bytes: u64, table: Lines,
+    next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, format_version: str, w: Waiting,
+) needs { std.sys.Fs } {
+    let env = Env.new()
+    env.names.clear()
+    env.format_version = format_version.clone()
+    let sc = Scratch.new()
+    let buf = std.bytes.Bytes.with_capacity(piece_bytes + 2 * LINE_SPARE)
+    loop {
+        if failed.load(.Relaxed) { break }
+        let k = next.fetch_add(1, .Relaxed)
+        let from = start + k * piece_bytes
+        if from >= size { break }
+        let to = if size - from > piece_bytes { from + piece_bytes } else { size }
+        let lines = fetch_piece(fd, size, from, to, mut buf)
+        let piece: Option<Piece> = if lines is .Some((a, b)) { read_piece(mut env, buf.view_of(), a, b, table, mut sc) } else { .None }
+        if piece is .None {
+            failed.store(true, .Relaxed)
+            break
+        }
+        w.hand_over(k, move piece)
+        w.join_ready(table, failed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Putting the pieces together
+
+// What a piece adds to the numbers in its expressions.
+@derive(Copy)
+struct PieceBase {
+    first: u64, // id of its first expression, or of what comes next
+    us: u32, // where its part of base_us_pool begins
+    decls: u64, // its first declaration
+}
+
+struct Joined {
+    sc: Scratch,
+    hashes: Vec<u32>, // of all names but the anonymous one
+    bases: Vec<PieceBase>,
+    block_order: u32,
+}
+
+// What has been put together so far.
+struct Joining { env: Env, j: Joined, next: u64 }
+
+// The pieces are put together while others are still being read, by one worker at a time:
+// when there is a piece that comes next, one does all that are ready.
+struct Waiting {
+    pieces: std.sync.Mutex<Vec<Option<Piece>>>, // by number
+    joining: std.sync.Mutex<Joining>,
+    busy: std.sync.Atomic<bool>,
+}
+
+fn Waiting.hand_over(w: Waiting, k: u64, move piece: Option<Piece>) {
+    w.pieces.with({ mut v => std.mem.swap(mut v[k], mut piece) })
+}
+
+fn Waiting.take(w: Waiting, k: u64) -> Option<Piece> {
+    let p: Option<Piece> = .None
+    w.pieces.with({ mut v => if k < v.len() { std.mem.swap(mut v[k], mut p) } })
+    p
+}
+
+// If another is at it, that one or load_open does the rest.
+fn Waiting.join_ready(w: Waiting, lines: Lines, failed: std.sync.Atomic<bool>) {
+    if w.busy.swap(true, .AcqRel) { return }
+    w.joining.with({ mut s => s.join_next(w, lines, failed) })
+    w.busy.store(false, .Release)
+}
+
+fn Waiting.finish(move w: Waiting) -> Joining {
+    let Waiting { pieces, joining, busy: _ } = move w
+    let _ = std.sync.Mutex.into_inner(move pieces)
+    std.sync.Mutex.into_inner(move joining)
+}
+
+fn Joining.join_next(mut s: Joining, w: Waiting, lines: Lines, failed: std.sync.Atomic<bool>) {
+    while !failed.load(.Relaxed) {
+        let p = w.take(s.next)
+        if move p is .Some(p) {
+            if !join_piece(mut s.env, mut s.j, move p, lines) { failed.store(true, .Relaxed) }
+            s.next += 1
+        } else { return }
+    }
+}
+
+fn add_names(mut env: Env, mut j: Joined, p: Piece, strs: u32, nums: u32, from: u64, to: u64) {
+    for i in from..to {
+        env.names.push(p.names[i].moved(strs, nums))
+        j.hashes.push(p.notes.hashes[i])
+    }
+    j.sc.defined_names.dense_len = env.names.len()
+}
+
+fn add_known(mut env: Env, p: Piece, mut known: u64) {
+    while known < p.notes.known.len() && p.notes.known[known].to_u64() < env.names.len() {
+        let id = p.notes.known[known]
+        let n = env.names[id.to_u64()]
+        let s = env.name_strs[n.str_idx()].clone()
+        env.register_known_name(id, n.pre, s)
+        known += 1
+    }
+}
+
+fn add_decls(mut env: Env, mut j: Joined, p: Piece, exprs: u64, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let e = p.decls[i]
+        if e.type_expr.to_u64() >= exprs || e.value_expr.to_u64() >= exprs { return false }
+        if e.name.to_u64() >= env.names.len() || is_declared(env, e.name) { return false }
+        e.lparams_off = env.decl_lparams_pool.len().to_u32()
+        let at = p.decls[i].lparams_off.to_u64()
+        for u in p.lparams.view_of()[at..at + e.lparams_len.to_u64()] { env.decl_lparams_pool.push(u) }
+        e.block_order = j.block_order
+        env.decl_names_pool.push(e.name)
+        add_decl(mut env, e.name, e)
+        j.block_order += 1
+    }
+    true
+}
+
+// The hash of a name that is in `env`, for names_differ.
+fn hash_of(env: Env, n: NameNode) -> u32 {
+    (if n.is_str() { str_name_hash(n.pre, env.name_strs[n.str_idx()]) } else { num_name_hash(n.pre, env.name_num(n)) }).to_u32()
+}
+
+// Reads a line that was kept. False if it is not what read_piece took it for.
+fn add_line(mut env: Env, mut j: Joined, line: RestLine, text: [u8], lines: Lines) -> bool {
+    let names = env.names.len()
+    let levels = env.base_levels.len()
+    let blocks = j.block_order
+    j.sc.held_id = NONE_U32
+    let pos = 0u64
+    let ok = try {
+        parse_line(mut env, text, mut pos, mut j.sc, mut j.block_order, 0)?
+        skip_ws(text, mut pos)
+        pos == text.len()
+    } catch { KernelError { .. } => false }
+    if !ok || j.sc.defined_names.has_gaps || j.sc.defined_levels.has_gaps { return false }
+    if env.names.len() != names + (if line.kind == REST_NAME { 1 } else { 0 }) { return false }
+    if env.base_levels.len() != levels + (if line.kind == REST_LEVEL { 1 } else { 0 }) { return false }
+    if j.block_order != blocks + (if line.kind == REST_DECL { 1 } else { 0 }) { return false }
+    if line.kind == REST_NAME { j.hashes.push(hash_of(env, env.names[names])) }
+    if line.kind != REST_EXPR { return j.sc.held_id == NONE_U32 }
+    // The universes of a constant are counted from where those of the piece begin.
+    if j.sc.held.tag == EXPR_CONST { j.sc.held.b -= j.bases[j.bases.len() - 1].us }
+    if j.sc.held_id.to_u64() != line.exprs || !store_node(lines, mut j.sc.room, line.exprs, j.sc.held) { return false }
+    j.sc.defined_exprs.dense_len = line.exprs + 1
+    true
+}
+
+fn join_piece(mut env: Env, mut j: Joined, move p: Piece, lines: Lines) -> bool {
+    let exprs = j.sc.defined_exprs.dense_len
+    if p.first != NOT_THERE && p.first != exprs { return false }
+    if p.first_name != NOT_THERE && p.first_name != env.names.len() { return false }
+    if p.first_name == NOT_THERE && p.max_name >= env.names.len() { return false }
+    if p.notes.need_levels > env.base_levels.len() { return false }
+    j.bases.push(PieceBase { first: exprs, us: env.base_us_pool.len().to_u32(), decls: env.decls.len() })
+    env.base_us_pool.append_copy(p.us)
+    let strs = env.name_strs.len().to_u32()
+    let nums = env.name_nums.len().to_u32()
+    env.name_nums.append_copy(p.nums)
+    env.name_strs.append_move(move std.mem.replace(mut p.strs, []))
+    let names = 0u64
+    let decls = 0u64
+    let known = 0u64
+    // Within a piece the reader has checked that declarations use what is defined.
+    let limit = if p.first == NOT_THERE { exprs } else { p.after }
+    for line in p.lines.view_of() {
+        add_names(mut env, mut j, p, strs, nums, names, line.names)
+        add_known(mut env, p, mut known)
+        if !add_decls(mut env, mut j, p, limit, decls, line.decls) { return false }
+        names = line.names
+        decls = line.decls
+        if p.first != NOT_THERE { j.sc.defined_exprs.dense_len = line.exprs }
+        if !add_line(mut env, mut j, line, p.text.view_of()[line.from..line.to], lines) { return false }
+    }
+    add_names(mut env, mut j, p, strs, nums, names, p.names.len())
+    add_known(mut env, p, mut known)
+    if !add_decls(mut env, mut j, p, limit, decls, p.decls.len()) { return false }
+    if p.first != NOT_THERE { j.sc.defined_exprs.dense_len = p.after }
+    true
+}
+
+// Whether two names end with the same text or number. Neither is the anonymous one.
+@inline(always)
+fn same_last(env: Env, m: NameNode, n: NameNode) -> bool {
+    if m.is_str() != n.is_str() { return false }
+    if n.is_str() { std.bytes.eq(env.name_strs[m.str_idx()], env.name_strs[n.str_idx()]) } else { env.name_num(m) == env.name_num(n) }
+}
+
+// Whether no two names with a hash that is `shard` modulo `shards` are the same.
+@overflow(wrap)
+fn names_differ(env: Env, hashes: [u32], shard: u64, shards: u64) -> bool {
+    let count = 0u64
+    for h in hashes {
+        if h.to_u64() % shards == shard { count += 1 }
+    }
+    let slots = Vec.filled<u32>(next_pow2(count * 2 + 64), 0)
+    let mask = slots.len() - 1
+    let i = 0u64
+    while i < hashes.len() {
+        let h = hashes[i].to_u64()
+        i += 1
+        if h % shards != shard { continue }
+        // The anonymous name has no hash.
+        let n = env.names[i]
+        let at = name_mix(h, shards) & mask
+        while slots[at] != 0 {
+            let k = slots[at].to_u64()
+            let m = env.names[k]
+            if hashes[k - 1].to_u64() == h && m.pre == n.pre && same_last(env, m, n) {
+                return false
+            }
+            at = (at + 1) & mask
+        }
+        slots[at] = i.to_u32()
+    }
+    true
+}
+
+// Reads the start of the file as usual. Returns where the rest begins, or .None.
+fn read_head(fd: std.os.Fd, size: u64, head_bytes: u64, mut env: Env, mut sc: Scratch, mut block_order: u32) -> Option<u64> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let want = if head_bytes < size { head_bytes } else { return .None }
+    let got = try { std.sys.Fs.read_at(fd, 0, want, mut buf)? } catch { std.sys.IoError { .. } => { return .None } }
+    if got != want { return .None }
+    let end = find_last_nl(buf.view_of(), 0) + 1
+    if end > buf.len() { return .None }
+    let line_no = 0u64
+    try {
+        parse_lines_slice(mut env, mut sc, mut block_order, mut line_no, buf.view_of()[0..end], false)?
+    } catch { KernelError { .. } => { return .None } }
+    if !sc.has_meta || sc.defined_names.has_gaps || sc.defined_levels.has_gaps || sc.defined_exprs.has_gaps { return .None }
+    .Some(end)
+}
+
+fn load_open(fd: std.os.Fd, size: u64, threads: u64, piece_bytes: u64, how: LoadHow, mut huge: HugePages) -> Option<Env> needs { std.sys.Fs, std.tasks.Tasks, Pages } {
+    let env = Env.new()
+    let sc = Scratch.new()
+    reserve_env_for_size(mut env, mut sc, HEAD_BYTES)
+    let block_order = 0u32
+    let .Some(start) = read_head(fd, size, if piece_bytes < PIECE_BYTES { MIN_HEAD_BYTES } else { HEAD_BYTES }, mut env, mut sc, mut block_order) else { return .None }
+
+    // A file with shorter lines than this has too few bytes for anything else. The numbers
+    // that lines have in Lines.packed need 28 bits.
+    if threads > 1024 { return .None }
+    let rows = std.num.min(size / 40 + 4096, REGION_IDS - (threads + 3) * LINE_ROOM)
+    let lines = Lines.new(rows, threads)
+    let left = huge.left
+    if size >= PARALLEL_MIN_BYTES {
+        huge.look(if how == .Whole { memory_need(size) } else { regions_need(size, threads) })
+        left = huge.left
+        ask_huge_mappings(mut left)
+    }
+    let i = 0u64
+    while i < sc.defined_exprs.dense_len {
+        if !store_node(lines, mut sc.room, i, without_ids(unindexed(env.base_exprs[i]))) { return .None }
+        i += 1
+    }
+    env.base_exprs = []
+    sc.copies = []
+    sc.mode = READ_REST
+
+    // More than there are in most files. What is not used costs nothing.
+    let names = env.names.len() + size / 512
+    env.names.reserve(names)
+    env.name_strs.reserve(names)
+    env.decl_by_name.reserve(names)
+    let j = Joined { sc: move sc, hashes: Vec.with_capacity<u32>(names), bases: [], block_order }
+    j.bases.push(PieceBase { first: 0, us: 0, decls: 0 })
+    for i in 1..env.names.len() {
+        j.hashes.push(hash_of(env, env.names[i]))
+    }
+    let version = env.format_version.clone()
+    let pieces: Vec<Option<Piece>> = []
+    let n = (size - start - 1) / piece_bytes + 1
+    while pieces.len() < n { pieces.push(.None) }
+    let next = std.sync.Atomic.new(0)
+    let failed = std.sync.Atomic.new(false)
+    let w = Waiting {
+        pieces: std.sync.Mutex.new(move pieces),
+        joining: std.sync.Mutex.new(Joining { env: move env, j: move j, next: 0 }),
+        busy: std.sync.Atomic.new(false),
+    }
+    std.tasks.parallel_for(threads, { _w => read_pieces(fd, size, start, piece_bytes, lines, next, failed, version, w) })
+    // A piece that was handed over just when another stopped looking.
+    w.join_ready(lines, failed)
+    let s = Waiting.finish(move w)
+    if failed.load(.Relaxed) || s.next != n { return .None }
+    env = move s.env
+    j = move s.j
+
+    let total = j.sc.defined_exprs.dense_len
+    // Nothing to share out. The usual way says what is missing.
+    if total == 0 { return .None }
+    std.tasks.parallel_for(threads, { w =>
+        if !names_differ(env, j.hashes, w, threads) { failed.store(true, .Relaxed) }
+    })
+    if failed.load(.Relaxed) { return .None }
+    env.regions = Regions.make(mut env, move lines, move j.bases, total, threads, how == .Poison)
+    // One worker will check so few.
+    if how == .Whole || (how == .ByRegion && env.decls.len() < FEW_DECLS) {
+        env.complete()
+    } else {
+        env.indexed = true
+        if !env.regions.place(threads) { return .None }
+        env.base_exprs = Vec.filled<ExprNode>(env.regions.places(), blank_expr())
+        // Only here do the tables of lines stay for the check.
+        huge.left = left
+    }
+    .Some(move env)
+}
+
+// Reads the export in the open file with that many threads. Returns .None if it has to be
+// read in the usual way: it is short or not a file, something is wrong with it, or it is
+// not written as lean4export would. Reading from a pipe takes from it, so that is left to
+// the usual way untouched. Here each read says where, which leaves `fd` at its beginning.
+// `piece_bytes` is 0 except in tests.
+pub fn load_parallel(fd: std.os.Fd, threads: u64, piece_bytes: u64, how: LoadHow, mut huge: HugePages) -> Option<Env> needs { std.sys.Fs, std.tasks.Tasks, Pages } {
+    if threads <= 1 { return .None }
+    let size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => 0 }
+    let least = if piece_bytes == 0 { PARALLEL_MIN_BYTES } else { MIN_HEAD_BYTES }
+    if size < least || size > MAX_PRERESERVE_BYTES { return .None }
+    let env = load_open(fd, size, threads, if piece_bytes == 0 { PIECE_BYTES } else { piece_bytes }, how, mut huge)
+    // Its tables are gone, and the usual way needs another amount of memory.
+    if env is .None { huge = HugePages.new(huge.mode) }
+    env
+}

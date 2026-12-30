@@ -1,0 +1,715 @@
+namespace leaner
+
+pub struct CheckConfig {
+    pub num_threads: u64,
+    pub max_depth: u32,
+    pub permit_all_axioms: bool,
+    pub permitted_axioms: Vec<str>,
+    pub only_decl: str,
+    pub poison: bool, // for tests: spoil the expressions of each region after it is checked
+    pub huge_bytes: u64, // how much of all workers' tables may take huge pages
+}
+
+pub fn CheckConfig.default() -> CheckConfig {
+    CheckConfig {
+        num_threads: 1,
+        max_depth: DEFAULT_TC_DEPTH,
+        permit_all_axioms: false,
+        permitted_axioms: [],
+        only_decl: "",
+        poison: false,
+        huge_bytes: 0,
+    }
+}
+
+pub struct CheckStats {
+    pub total_decls: u64,
+    pub axioms_checked: u64,
+    pub defs_checked: u64,
+    pub opaques_checked: u64,
+    pub thms_checked: u64,
+    pub quots_checked: u64,
+    pub inductives_checked: u64,
+    pub ctors_checked: u64,
+    pub recs_checked: u64,
+    // How often the fast engine left a declaration to the slow checker, if there is one worker.
+    pub gave_up: u64,
+    pub axiom_names: Vec<str>,
+}
+
+fn CheckStats.empty() -> CheckStats {
+    CheckStats {
+        total_decls: 0,
+        axioms_checked: 0,
+        defs_checked: 0,
+        opaques_checked: 0,
+        thms_checked: 0,
+        quots_checked: 0,
+        inductives_checked: 0,
+        ctors_checked: 0,
+        recs_checked: 0,
+        gave_up: 0,
+        axiom_names: [],
+    }
+}
+
+// CLI names use unquoted, dot-separated components. A single Name.str
+// containing a dot must never satisfy a target or an axiom permission for
+// a hierarchical name with the same display text. Neither may `Name.anonymous`,
+// which has no components and shares its text with the string "[anonymous]".
+fn plain_cli_name(env: Env, name: u32) -> bool {
+    if name == 0 { return false }
+    let id = name
+    while id != 0 {
+        let node = env.names[id.to_u64()]
+        if node.is_str() {
+            let s = env.name_strs[node.str_idx()]
+            if s.is_empty() || s.contains(".") { return false }
+            let i = 0u64
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                i += 1
+            }
+            if i == s.len() { return false }
+        }
+        id = node.pre
+    }
+    true
+}
+
+fn str_vec_contains(xs: Vec<str>, target: str) -> bool {
+    let n = xs.len()
+    for i in 0..n {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+// `prefix` starts each message. If it is not empty, it ends in ": ".
+fn check_dup_lparams(env: Env, lparams: [u32], prefix: str) fails { KernelError } {
+    let n = lparams.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if lparams[i] == lparams[j] {
+                let pstr = env.name_to_str(lparams[i])
+                fail KernelError.make("UniverseMismatch", "${prefix}duplicate level parameter $pstr")
+            }
+        }
+    }
+}
+
+fn expr_has_const(es: ExprStore, env: Env, e: u32) -> bool {
+    let seen = Set.new<u32>()
+    let todo: Vec<u32> = []
+    todo.push(e)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        if seen.contains(x) { continue }
+        seen.insert(x)
+        let node = es.get(env, x)
+        if node.tag == EXPR_CONST || node.tag == EXPR_PROJ { return true }
+        push_parts(node, mut todo)
+    }
+    false
+}
+
+fn validate_expr(
+    mut es: ExprStore,
+    ls: LevelStore,
+    env: Env,
+    e: u32,
+    lparams: [u32],
+    prefix: str,
+    what: str,
+    forbid_consts: bool,
+) fails { KernelError } {
+    if e == NONE_U32 || expr_index(e.to_u64()) >= env.base_exprs.len() {
+        fail KernelError.make("InvalidExpr", "${prefix}invalid $what expression id")
+    }
+    let node = es.get(env, e)
+    if node.raw_range != 0 {
+        fail KernelError.make("LooseBVar", "${prefix}loose bound variable in $what")
+    }
+    if expr_has_fvar(node) {
+        fail KernelError.make("UnexpectedFVar", "${prefix}unexpected free variable in $what")
+    }
+    if es.has_undef_level_param_fast(ls, env, e, lparams) {
+        fail KernelError.make("UniverseMismatch", "${prefix}undefined universe parameter in $what")
+    }
+    if forbid_consts && expr_has_const(es, env, e) {
+        fail KernelError.make("ForwardRef", "${prefix}declaration at block 0 cannot reference constants in $what")
+    }
+}
+
+fn decl_kind_str(kind: u8) -> str {
+    if kind == DECL_AXIOM { "axiom" }
+    else if kind == DECL_DEF { "def" }
+    else if kind == DECL_OPAQUE { "opaque" }
+    else if kind == DECL_THM { "thm" }
+    else if kind == DECL_QUOT { "quot" }
+    else if kind == DECL_IND { "ind" }
+    else if kind == DECL_CTOR { "ctor" }
+    else if kind == DECL_REC { "rec" }
+    else { "unknown" }
+}
+
+fn has_body(decl: DeclEntry) -> bool {
+    decl.kind == DECL_DEF || decl.kind == DECL_OPAQUE || decl.kind == DECL_THM
+}
+
+fn hc_accepts(mut hc: Hc, env: Env, decl: DeclEntry, max_allowed: u32) -> bool needs { Pages } {
+    // Block 0 has no predecessors, which `max_allowed` cannot express.
+    !hc.off && env.indexed
+        && decl.block_order > 0 && decl.block_order < env.open_order
+        && (!hc.window.on || (is_closed(env, decl.type_expr) && (!has_body(decl) || is_closed(env, decl.value_expr))))
+        && hc.check_decl(env, decl, max_allowed)
+}
+
+fn check_single_decl_inner(
+    mut tc: TypeChecker,
+    mut hc: Hc,
+    env: Env,
+    decl: DeclEntry,
+    cfg: CheckConfig,
+    tried: bool, // whether the fast checker has given up on it
+) needs { Pages } fails { KernelError } {
+    let lparams = decl_lparams_view(env, decl)
+    check_dup_lparams(env, lparams, "")?
+
+    if decl.safety != SAFETY_SAFE && decl.kind != DECL_THM && decl.kind != DECL_QUOT {
+        fail KernelError.make("UnsafeDecl", "unsafe declaration rejected")
+    }
+    if decl.kind == DECL_AXIOM && !cfg.permit_all_axioms
+        && !(plain_cli_name(env, decl.name) && str_vec_contains(cfg.permitted_axioms, env.name_to_str(decl.name))) {
+        fail KernelError.make("UnpermittedAxiom", "unpermitted axiom")
+    }
+    if decl.kind == DECL_QUOT && env.known.eq_ty == NONE_U32 {
+        fail KernelError.make("InvalidQuot", "Eq must be declared before quotient primitives")
+    }
+    if decl.kind > DECL_REC {
+        fail KernelError.make("UnknownDeclKind", "unknown declaration kind")
+    }
+
+    let allow_same_block = decl.kind == DECL_CTOR || decl.kind == DECL_REC
+    let max_allowed = if allow_same_block || decl.block_order == 0 { decl.block_order } else { decl.block_order - 1 }
+    let forbid_consts = !allow_same_block && decl.block_order == 0
+
+    // The fast checker makes the same checks as the code below, or gives up.
+    if !tried && hc_accepts(mut hc, env, decl, max_allowed) { return }
+
+    pass_window(mut tc.window, mut hc.window)
+    tc.reset(max_allowed, lparams)
+    validate_expr(mut tc.es, tc.ls, env, decl.type_expr, lparams, "", "type", forbid_consts)?
+    if has_body(decl) { validate_expr(mut tc.es, tc.ls, env, decl.value_expr, lparams, "", "value", forbid_consts)? }
+    let ty_ty = tc.infer_type(env, decl.type_expr, false)?
+    let ty_sort = tc.ensure_sort(env, ty_ty)?
+    if decl.kind == DECL_THM && !tc.ls.is_zero(env, ty_sort) {
+        fail KernelError.make("NonPropTheorem", "theorem type is not in Prop")
+    }
+    if has_body(decl) {
+        let val_ty = tc.infer_type(env, decl.value_expr, false)?
+        if !tc.is_def_eq(env, val_ty, decl.type_expr)? {
+            fail KernelError.make("TypeMismatch", "value type is not definitionally equal to declared type")
+        }
+    }
+    if decl.kind == DECL_REC {
+        let rinfo = env.rec_infos[decl.aux_idx.to_u64()]
+        for ri in rinfo.rules_off..rinfo.rules_off + rinfo.rules_len {
+            let rule = tc.window.rule(env, ri)
+            validate_expr(mut tc.es, tc.ls, env, rule.rhs, lparams, "", "recursor rule rhs", false)?
+            let _ = tc.infer_type(env, rule.rhs, false)?
+        }
+    }
+}
+
+// Large, so it is made in a frame that is gone once checking starts.
+@inline(never)
+fn fast_engine(env: Env, cfg: CheckConfig) -> Vec<Hc> needs { Pages } {
+    let v = Vec.with_capacity<Hc>(1)
+    v.push(Hc.for_workers(env, cfg.num_threads))
+    v[0].huge = if cfg.num_threads > 1 { cfg.huge_bytes / cfg.num_threads } else { cfg.huge_bytes }
+    v[0].ask_huge()
+    v
+}
+
+fn check_single_decl(
+    mut tc: TypeChecker,
+    mut hc: Hc,
+    env: Env,
+    decl_id: u32,
+    cfg: CheckConfig,
+) needs { Pages } fails { KernelError } {
+    tc.max_depth = cfg.max_depth
+    hc.off = cfg.max_depth < DEFAULT_TC_DEPTH
+    // A caller who raises the limit provides the stack for it.
+    if cfg.max_depth > DEFAULT_TC_DEPTH { hc.max_depth = HC_MAX_DEPTH + cfg.max_depth + cfg.max_depth / 8 }
+    let decl = env.decls[decl_id.to_u64()]
+    if hc.window.on {
+        decl.type_expr = hc.window.type_of(env, decl_id)
+        if has_body(decl) { decl.value_expr = hc.window.value_of(env, decl_id) }
+    }
+    // Most need nothing else, and one universe parameter is no duplicate.
+    let first = has_body(decl) && decl.block_order > 0 && decl.lparams_len <= 1
+        && (decl.kind == DECL_THM || decl.safety == SAFETY_SAFE)
+    if first && hc_accepts(mut hc, env, decl, decl.block_order - 1) {
+        pass_window(mut hc.window, mut tc.window)
+        return
+    }
+    try {
+        check_single_decl_inner(mut tc, mut hc, env, decl, cfg, first)?
+        pass_window(mut hc.window, mut tc.window)
+    } catch {
+        e => {
+            pass_window(mut hc.window, mut tc.window)
+            let real_name = env.name_to_str(decl.name)
+            let kind_str = decl_kind_str(decl.kind)
+            let emsg = e.msg
+            fail KernelError.make(e.kind, "in $real_name ($kind_str): $emsg")
+        }
+    }
+}
+
+// All public verification modes check the complete export. A requested
+// declaration is an additional presence constraint, never a trust boundary.
+pub fn require_target(env: Env, target: str) fails { KernelError } {
+    let i = 0u64
+    while i < env.decls.len() {
+        if env.name_to_str(env.decls[i].name) == target && plain_cli_name(env, env.decls[i].name) {
+            return
+        }
+        i += 1
+    }
+    fail KernelError.make("MissingTarget", "declaration not exported: $target")
+}
+
+// Whether the inductive blocks are apart and in order, every type, constructor
+// and recursor is in one of them, and nothing else has the name of a recursor.
+fn blocks_in_place(env: Env) -> bool {
+    let nb = env.ind_block_starts.len()
+    if env.ind_block_ends.len() != nb { return false }
+    let b = 0u64
+    let end = 0u64
+    let n = env.decls.len()
+    for i in 0..n {
+        if b < nb && env.ind_block_starts[b].to_u64() == i {
+            if i < end { return false }
+            end = env.ind_block_ends[b].to_u64()
+            if end <= i || end > n { return false }
+            b += 1
+        }
+        let d = env.decls[i]
+        if i >= end && (d.kind == DECL_IND || d.kind == DECL_CTOR || d.kind == DECL_REC) { return false }
+        if d.kind != DECL_REC && is_reserved_rec_name(env, d.name) { return false }
+    }
+    b == nb
+}
+
+// Checks the declarations one after the other.
+//
+// Most inductive blocks pass the direct comparisons, which come first. What
+// these leave open is covered by the check of each declaration. The other
+// blocks are validated in full when their turn comes, and then refer only to
+// checked declarations.
+struct InOrder {
+    tc: TypeChecker,
+    hc: Vec<Hc>, // one, kept off the stack
+    ind: IndDirect,
+    left: Vec<u32>, // blocks to validate in full
+    next: u64, // the first of them that has not been
+}
+
+fn InOrder.new(env: Env, cfg: CheckConfig) -> InOrder needs { Pages } fails { KernelError } {
+    let tc = TypeChecker.new(env)
+    let left: Vec<u32> = []
+    if blocks_in_place(env) {
+        let ind = IndDirect.new(true)
+        let rec = RecDirect.new(env)
+        let b = 0u32
+        while b.to_u64() < env.ind_block_starts.len() {
+            let start = env.ind_block_starts[b.to_u64()]
+            let end = env.ind_block_ends[b.to_u64()]
+            let accepted = try {
+                validate_single_ind_block(mut tc, mut ind, env, start.to_u64(), end.to_u64())?
+            } catch { KernelError { .. } => false }
+            if !accepted || !rec.accepts(mut tc.window, env, start, end) { left.push(b) }
+            b += 1
+        }
+    } else {
+        validate_inductives(env)?
+        validate_recursors(env)?
+    }
+    let hc = fast_engine(env, cfg)
+    InOrder { tc: move tc, hc: move hc, ind: IndDirect.new(false), left: move left, next: 0 }
+}
+
+fn InOrder.check(mut o: InOrder, env: Env, i: u64, cfg: CheckConfig) needs { Pages } fails { KernelError } {
+    try {
+        if o.next < o.left.len() {
+            let b = o.left[o.next].to_u64()
+            if env.ind_block_starts[b].to_u64() == i {
+                let end = env.ind_block_ends[b]
+                o.tc.max_depth = DEFAULT_TC_DEPTH
+                let _ = validate_single_ind_block(mut o.tc, mut o.ind, env, i, end.to_u64())?
+                validate_ind_block(mut o.tc, env, i.to_u32(), end)?
+                o.next += 1
+            }
+        }
+        check_single_decl(mut o.tc, mut o.hc[0], env, i.to_u32(), cfg)?
+    } catch {
+        e => {
+            blocks_first(env, KernelError.make(e.kind, e.msg))?
+        }
+    }
+}
+
+const BLOCK_RUN: u64 = 32
+
+// Whether every inductive block is valid, by the checks of validate_inductives
+// and validate_recursors on all workers. A block may be looked at before an
+// earlier one turns out to be invalid; then the answer is false in any case.
+fn blocks_accepted(env: Env, workers: u64) -> bool needs { std.tasks.Tasks, Pages } {
+    if !blocks_in_place(env) { return false }
+    let next = std.sync.Atomic.new(0)
+    let ok = std.sync.Atomic.new(true)
+    std.tasks.parallel_for(workers, { _wid => validate_blocks(env, next, ok) })
+    ok.load(.Relaxed)
+}
+
+fn validate_blocks(env: Env, next: std.sync.Atomic<u64>, ok: std.sync.Atomic<bool>) needs { Pages } {
+    let tc = TypeChecker.new(env)
+    tc.window = Window.new(env)
+    // As for one thread: the direct comparisons alone first. What they leave open in a block that passes
+    // them is covered by the check of each of its declarations.
+    let direct = IndDirect.new(true)
+    let ind = IndDirect.new(false)
+    let rec = RecDirect.new(env)
+    let total = env.ind_block_starts.len()
+    loop {
+        let b = next.fetch_add(BLOCK_RUN, .Relaxed)
+        if b >= total { return }
+        let last = if BLOCK_RUN < total - b { b + BLOCK_RUN } else { total }
+        while b < last {
+            if !ok.load(.Relaxed) { return }
+            let start = env.ind_block_starts[b]
+            let end = env.ind_block_ends[b]
+            let accepted = try {
+                validate_single_ind_block(mut tc, mut direct, env, start.to_u64(), end.to_u64())?
+            } catch { KernelError { .. } => false }
+            try {
+                if !accepted || !rec.accepts(mut tc.window, env, start, end) {
+                    let _ = validate_single_ind_block(mut tc, mut ind, env, start.to_u64(), end.to_u64())?
+                    validate_ind_block(mut tc, env, start, end)?
+                }
+            } catch {
+                KernelError { .. } => {
+                    ok.store(false, .Relaxed)
+                    return
+                }
+            }
+            b += 1
+        }
+    }
+}
+
+fn validate_env(env: Env, cfg: CheckConfig, in_order: bool) -> CheckStats needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    if env.decls.is_empty() {
+        fail KernelError.make("MissingTarget", "empty declaration set")
+    }
+    if !cfg.only_decl.is_empty() {
+        require_target(env, cfg.only_decl)?
+    }
+    validate_primitives(env)?
+    // Validate the shared environment before any worker checks a declaration.
+    if !in_order && !blocks_accepted(env, cfg.num_threads) {
+        // Finds the failure to report, always the same one.
+        validate_inductives(env)?
+        validate_recursors(env)?
+    }
+
+    let stats = CheckStats.empty()
+    let total = env.decls.len()
+    stats.total_decls = total
+    for i in 0..total {
+        let d = env.decls[i]
+        if d.kind == DECL_AXIOM {
+            stats.axioms_checked += 1
+            stats.axiom_names.push(env.name_to_str(d.name))
+        } else if d.kind == DECL_DEF {
+            stats.defs_checked += 1
+        } else if d.kind == DECL_OPAQUE {
+            stats.opaques_checked += 1
+        } else if d.kind == DECL_THM {
+            stats.thms_checked += 1
+        } else if d.kind == DECL_QUOT {
+            stats.quots_checked += 1
+        } else if d.kind == DECL_IND {
+            stats.inductives_checked += 1
+        } else if d.kind == DECL_CTOR {
+            stats.ctors_checked += 1
+        } else if d.kind == DECL_REC {
+            stats.recs_checked += 1
+        }
+    }
+    stats
+}
+
+const NO_FAILURE: u64 = 18_446_744_073_709_551_615
+
+// Keeps the failure of the earliest declaration. Those before it are still
+// checked, so the one reported does not depend on the scheduling.
+// `first_failed` is only written under the lock.
+fn record_failure(
+    first_failed: std.sync.Atomic<u64>,
+    first_err: view std.sync.Mutex<Option<KernelError>>,
+    i: u64,
+    e: KernelError,
+) {
+    first_err.with { mut slot =>
+        if i < first_failed.load(.Relaxed) {
+            first_failed.store(i, .Relaxed)
+            slot = .Some(KernelError.make(e.kind, e.msg))
+        }
+    }
+}
+
+// Neighbouring declarations share most of their terms, and so do those of one part of a library. So each worker
+// has a stripe of them, which it takes in order, a few at a time. A worker whose stripe is done takes over the later
+// half of the longest that is left. A stripe is two numbers in the list: its next declaration and its end.
+const BITE: u64 = 256
+
+fn stripes_of(start: u64, end: u64, workers: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(workers * 2)
+    let w = 0u64
+    while w < workers {
+        v.push(start + (end - start) / workers * w)
+        v.push(if w + 1 == workers { end } else { start + (end - start) / workers * (w + 1) })
+        w += 1
+    }
+    v
+}
+
+// The next declarations for worker `w`, as their two ends, or nothing if there are none before `stop`.
+fn next_run(stripes: view std.sync.Mutex<Vec<u64>>, w: u64, stop: u64) -> (u64, u64) {
+    let from = 0u64
+    let to = 0u64
+    stripes.with({ mut s =>
+        let lo = s[2 * w]
+        let hi = if s[2 * w + 1] < stop { s[2 * w + 1] } else { stop }
+        if lo >= hi {
+            let best = 0u64
+            let most = 0u64
+            let v = 0u64
+            while 2 * v < s.len() {
+                let end = if s[2 * v + 1] < stop { s[2 * v + 1] } else { stop }
+                if end > s[2 * v] && end - s[2 * v] > most {
+                    most = end - s[2 * v]
+                    best = v
+                }
+                v += 1
+            }
+            if most > 0 {
+                lo = s[2 * best] + most / 2
+                hi = s[2 * best + 1]
+                s[2 * best + 1] = lo
+                s[2 * w] = lo
+                s[2 * w + 1] = hi
+                if hi > stop { hi = stop }
+            }
+        }
+        if lo < hi {
+            from = lo
+            to = if hi - lo > BITE { lo + BITE } else { hi }
+            s[2 * w] = to
+        }
+    })
+    (from, to)
+}
+
+fn check_worker(
+    env: Env,
+    cfg: CheckConfig,
+    worker: u64,
+    stripes: view std.sync.Mutex<Vec<u64>>,
+    first_failed: std.sync.Atomic<u64>,
+    first_err: view std.sync.Mutex<Option<KernelError>>,
+) needs { Pages } {
+    let tc = TypeChecker.new(env)
+    let hc = fast_engine(env, cfg)
+    check_runs(mut tc, mut hc[0], env, cfg, worker, stripes, first_failed, first_err)
+}
+
+fn check_runs(
+    mut tc: TypeChecker,
+    mut hc: Hc,
+    env: Env,
+    cfg: CheckConfig,
+    worker: u64,
+    stripes: view std.sync.Mutex<Vec<u64>>,
+    first_failed: std.sync.Atomic<u64>,
+    first_err: view std.sync.Mutex<Option<KernelError>>,
+) needs { Pages } {
+    loop {
+        // What is past a failure is left alone. The declarations before it are still checked.
+        let (i, end) = next_run(stripes, worker, first_failed.load(.Relaxed))
+        if i == end { return }
+        while i < end {
+            if i >= first_failed.load(.Relaxed) { break }
+            try {
+                check_single_decl(mut tc, mut hc, env, i.to_u32(), cfg)?
+            } catch {
+                e => {
+                    record_failure(first_failed, first_err, i, e)
+                    return
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// Checks the declarations from `start` to `end` on all workers. If one is not closed, those
+// after its block are only looked at if it passes, which it does not: nothing uses it before.
+fn check_parallel(env: Env, cfg: CheckConfig, start: u64, end: u64) needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    let from = start
+    if env.open_order != NONE_U32 {
+        let i = start
+        while i < end && env.decls[i].block_order <= env.open_order { i += 1 }
+        if i > start { check_range(env, cfg, start, i)? }
+        from = i
+    }
+    if from < end { check_range(env, cfg, from, end)? }
+}
+
+fn check_range(env: Env, cfg: CheckConfig, start: u64, end: u64) needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    let stripes: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new(stripes_of(start, end, cfg.num_threads))
+    let first_failed = std.sync.Atomic.new(NO_FAILURE)
+    let first_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
+    std.tasks.parallel_for(cfg.num_threads, { wid =>
+        check_worker(env, cfg, wid, stripes, first_failed, first_err)
+    })
+    let _ = std.sync.Mutex.into_inner(move stripes)
+    let err = std.sync.Mutex.into_inner(move first_err)
+    if err is .Some(e) {
+        fail e
+    }
+}
+
+// Checks the declarations region by region, see regions.blood.
+fn check_regions(env: Env, cfg: CheckConfig) needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    let next = std.sync.Atomic.new(0)
+    let first_failed = std.sync.Atomic.new(NO_FAILURE)
+    let first_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
+    std.tasks.parallel_for(cfg.num_threads, { w =>
+        let last: Vec<Hc> = []
+        let window = Window.new(env)
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= env.regions.list.len() { break }
+            // Later regions are past the failure as well.
+            if env.regions.list[i].decls >= first_failed.load(.Relaxed) { break }
+            // With `poison` there is an own area for each region, so that none is used twice.
+            check_region(mut window, env, cfg, i, if cfg.poison { i } else { w }, first_failed, first_err, mut last)
+            if cfg.poison { window.poison_own(env) }
+        }
+    })
+    let err = std.sync.Mutex.into_inner(move first_err)
+    if err is .Some(e) {
+        fail e
+    }
+}
+
+// Checks region `i` with the own area `own`. The checkers made here are new, and know
+// nothing of an expression in the window. The Hc is left in `hc`, but the next one takes
+// over only what is said in Hc.for_region.
+@inline(never)
+fn check_region(
+    mut w: Window, env: Env, cfg: CheckConfig, i: u64, own: u64,
+    first_failed: std.sync.Atomic<u64>, first_err: view std.sync.Mutex<Option<KernelError>>, mut hc: Vec<Hc>,
+) needs { Pages } {
+    let r = env.regions.list[i]
+    if r.decls == r.decls_end { return }
+    w.begin(env, r, own)
+    let tc = TypeChecker.new(env)
+    renew_engine(env, cfg, mut hc, w)
+    pass_window(mut hc[0].window, mut w)
+    let d = r.decls
+    while d < r.decls_end && d < first_failed.load(.Relaxed) {
+        try {
+            check_single_decl(mut tc, mut hc[0], env, d.to_u32(), cfg)?
+        } catch {
+            e => {
+                record_failure(first_failed, first_err, d, e)
+                break
+            }
+        }
+        d += 1
+    }
+    pass_window(mut w, mut hc[0].window)
+}
+
+// Its tables are too small for huge pages, so none are asked for. If they grow, Hc.clear does.
+@inline(never)
+fn renew_engine(env: Env, cfg: CheckConfig, mut hc: Vec<Hc>, w: Window) {
+    let last: Option<Hc> = try { .Some(hc.pop()?) } catch { std.NotFound { .. } => .None }
+    hc.push(Hc.for_region(env, move last, w))
+    hc[0].huge = cfg.huge_bytes / cfg.num_threads
+}
+
+// An error in any inductive block goes before one in a declaration, as for one thread.
+fn blocks_first(env: Env, e: KernelError) needs { Pages } fails { KernelError } {
+    validate_inductives(env)?
+    validate_recursors(env)?
+    fail KernelError.make(e.kind, e.msg)
+}
+
+// So few declarations are checked one after the other, by the thread that may have been
+// given a larger stack.
+pub const FEW_DECLS: u64 = 128
+
+pub fn check_env(env: Env, cfg: CheckConfig) -> CheckStats needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    check_in_steps(env, cfg, env.decls.len(), { _ => })?
+}
+
+pub fn check_env_with_progress(
+    env: Env,
+    cfg: CheckConfig,
+    progress_step: u64,
+) -> CheckStats needs { std.sys.Stdio, std.tasks.Tasks, Pages } fails { KernelError } {
+    if progress_step == 0 { return check_env(env, cfg)? }
+    let total = env.decls.len()
+    check_in_steps(env, cfg, progress_step, { at => std.sys.Stdio.eprintln("progress: checked $at / $total declarations") })?
+}
+
+// Calls `reached` with the number of declarations that have been checked, about every `step` of them.
+fn check_in_steps(env: Env, cfg: CheckConfig, step: u64, reached: (u64) -> ()) -> CheckStats needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    let total = env.decls.len()
+    let by_region = env.regions.list.len() > 0
+    let in_order = !by_region && (cfg.num_threads <= 1 || total < FEW_DECLS)
+    let stats = validate_env(env, cfg, in_order)?
+    if by_region {
+        try { check_regions(env, cfg)? } catch { e => blocks_first(env, KernelError.make(e.kind, e.msg))? }
+        return stats
+    }
+
+    if in_order {
+        let o = InOrder.new(env, cfg)?
+        let i = 0u64
+        while i < total {
+            o.check(env, i, cfg)?
+            i += 1
+            if i % step == 0 { reached(i) }
+        }
+        stats.gave_up = o.hc[0].gave_up
+        return stats
+    }
+
+    let start = 0u64
+    while start < total {
+        let end = if step < total - start { start + step } else { total }
+        try { check_parallel(env, cfg, start, end)? } catch { e => blocks_first(env, KernelError.make(e.kind, e.msg))? }
+        reached(end)
+        start = end
+    }
+    stats
+}

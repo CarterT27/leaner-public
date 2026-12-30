@@ -1,0 +1,189 @@
+namespace leaner
+
+// Only the declarations whose meaning the kernel assumes are pinned. An
+// ordinary definition with a nonstandard implementation of e.g. Nat.add
+// must reduce by its own body. All declarations still go through typechecking.
+//
+// Match scripts/primitive_manifest.py. Serialize the closure breadth first,
+// following definition bodies and constructor types, but not opaque bodies
+// or theorem proofs. Recursor equations are independently reconstructed.
+// Lengths, structured names and relative universe parameter positions make
+// the encoding independent of interning order and binder spelling.
+struct PrimitiveClosure {
+    bytes: std.bytes.Bytes,
+    queue: Vec<u32>,
+    seen: Set<u32>,
+}
+
+fn PrimitiveClosure.reference(mut c: PrimitiveClosure, env: Env, name: u32) -> bool {
+    let id = name
+    while id != 0 {
+        if id.to_u64() >= env.names.len() || c.bytes.len() > 1_048_576 { return false }
+        let n = env.names[id.to_u64()]
+        if n.is_str() {
+            let s = env.name_strs[n.str_idx()]
+            c.bytes.push_byte('s')
+            c.bytes.push_u64_le(s.len())
+            c.bytes.push_str(s)
+        } else if n.kind() == NAME_NUM {
+            c.bytes.push_byte('n')
+            c.bytes.push_u64_le(env.name_num(n))
+        } else { return false }
+        id = n.pre
+    }
+    c.bytes.push_byte(';')
+    if !c.seen.contains(name) {
+        c.seen.insert(name)
+        c.queue.push(name)
+    }
+    true
+}
+
+fn PrimitiveClosure.level(mut c: PrimitiveClosure, env: Env, d: DeclEntry, id: u32, depth: u32) -> bool {
+    if depth > 256 || c.bytes.len() > 1_048_576 || id.to_u64() >= env.base_levels.len() { return false }
+    let l = env.base_levels[id.to_u64()]
+    c.bytes.push_byte(l.tag)
+    if l.tag == LVL_ZERO { return true }
+    if l.tag == LVL_PARAM {
+        for i in 0..d.lparams_len {
+            if env.decl_lparams_pool[(d.lparams_off + i).to_u64()] == l.a {
+                c.bytes.push_u64_le(i.to_u64())
+                return true
+            }
+        }
+        return false
+    }
+    c.level(env, d, l.a, depth + 1) && (l.tag == LVL_SUCC || c.level(env, d, l.b, depth + 1))
+}
+
+fn PrimitiveClosure.expr(mut c: PrimitiveClosure, env: Env, d: DeclEntry, id: u32, depth: u32) -> bool {
+    if depth > 256 || c.bytes.len() > 1_048_576 || expr_index(id.to_u64()) >= env.base_exprs.len() { return false }
+    let n = env.base_exprs[expr_index(id.to_u64())]
+    c.bytes.push_byte(n.tag)
+    let next = depth + 1
+    if n.tag == EXPR_BVAR {
+        c.bytes.push_u64_le(n.a.to_u64())
+    } else if n.tag == EXPR_LIT_NAT_SMALL {
+        c.bytes.push_u64_le(unpack_u64(n.a, n.b))
+    } else if n.tag == EXPR_SORT {
+        return c.level(env, d, n.a, 0)
+    } else if n.tag == EXPR_CONST {
+        if !c.reference(env, n.a) { return false }
+        c.bytes.push_u64_le(n.c.to_u64())
+        for i in 0..n.c {
+            if !c.level(env, d, env.base_us_pool[(n.b + i).to_u64()], 0) { return false }
+        }
+    } else if n.tag == EXPR_PROJ {
+        if !c.reference(env, n.a) { return false }
+        c.bytes.push_u64_le(n.b.to_u64())
+        return c.expr(env, d, n.c, next)
+    } else if n.tag == EXPR_APP {
+        return c.expr(env, d, n.a, next) && c.expr(env, d, n.b, next)
+    } else if n.tag == EXPR_LAM || n.tag == EXPR_FORALL || n.tag == EXPR_LET {
+        return c.expr(env, d, n.b, next) && c.expr(env, d, n.c, next)
+            && (n.tag != EXPR_LET || c.expr(env, d, n.d, next))
+    } else { return false }
+    true
+}
+
+// Entries of env.preludes, a power of two. Each is 0, or says of one name whether it is what
+// it is in Lean: the name times 4, 2 if so, and 1. That depends on nothing but `env`, so it
+// does not matter which worker found it out. An entry may take the place of another.
+const PRELUDES: u64 = 64
+
+fn matches_prelude(mut w: Window, env: Env, name: u32) -> bool needs { Pages } {
+    let key = (name.to_u64() << 2) | 1
+    let known = load_at(env.preludes, name.to_u64() & (PRELUDES - 1))
+    if (known & ~2) == key { return (known & 2) != 0 }
+    let ok = compare_prelude(mut w, env, name)
+    store_at(env.preludes, name.to_u64() & (PRELUDES - 1), if ok { key | 2 } else { key })
+    ok
+}
+
+@inline(never)
+fn compare_prelude(mut w: Window, env: Env, name: u32) -> bool needs { Pages } {
+    let expected = primitive_digest(env.name_to_str(name), env.format_version, env.lean_version)
+    if expected.is_empty() { return false }
+    let c = PrimitiveClosure {
+        bytes: std.bytes.Bytes.new(), queue: [], seen: Set.new<u32>(),
+    }
+    if !c.reference(env, name) { return false }
+    let i = 0u64
+    while i < c.queue.len() {
+        let id = env.find_decl_id(c.queue[i])
+        if id == NONE_U32 { return false }
+        let d = w.decl(env, id)
+        c.bytes.push_byte(d.kind)
+        c.bytes.push_u64_le(d.lparams_len.to_u64())
+        if !c.expr(env, d, d.type_expr, 0) { return false }
+        if d.kind == DECL_DEF {
+            if d.value_expr == NONE_U32 { d.value_expr = w.value_of(env, id) }
+            if !c.expr(env, d, d.value_expr, 0) { return false }
+        } else if d.kind == DECL_QUOT {
+            c.bytes.push_byte(d.quot_kind)
+        } else if d.kind == DECL_IND {
+            let info = env.ind_infos[d.aux_idx.to_u64()]
+            c.bytes.push_u64_le(info.num_params.to_u64())
+            c.bytes.push_u64_le(info.num_indices.to_u64())
+            c.bytes.push_u64_le(info.ctors_len.to_u64())
+            for j in 0..info.ctors_len {
+                if !c.reference(env, env.decl_names_pool[(info.ctors_off + j).to_u64()]) { return false }
+            }
+        }
+        i += 1
+    }
+    std.enc.hex_32(std.crypto.sha256(c.bytes.view_of())) == expected
+}
+
+// This cache survives checker resets because the input environment is immutable.
+pub fn TypeChecker.native_op_enabled(mut tc: TypeChecker, env: Env, name: u32) -> bool needs { Pages } {
+    if tc.native_ops.lookup(name) is .Some(enabled) {
+        return enabled != 0
+    }
+    let ok = matches_prelude(mut tc.window, env, name)
+    tc.native_ops.insert(name, if ok { 1 } else { 0 })
+    ok
+}
+
+pub fn validate_primitives(env: Env) needs { Pages } fails { KernelError } {
+    let w = Window.new(env)
+    let k = env.known
+    if env.find_decl_id(k.nat) == NONE_U32
+        && (env.find_decl_id(k.nat_zero) != NONE_U32 || env.find_decl_id(k.nat_succ) != NONE_U32) {
+        fail KernelError.make("InvalidPrimitive", "Nat constructors require the standard Nat declaration")
+    }
+    let roots = [k.nat, k.bool_ty, k.string_ty, k.string_of_list, k.char_of_nat, k.eq_ty]
+    for id in roots {
+        if env.find_decl_id(id) != NONE_U32 && !matches_prelude(mut w, env, id) {
+            let name = env.name_to_str(id)
+            fail KernelError.make("InvalidPrimitive", "incorrect Lean primitive: $name")
+        }
+    }
+    if env.format_version == "3.2.0" && env.find_decl_id(k.byte_array) != NONE_U32 && !matches_prelude(mut w, env, k.byte_array) {
+        fail KernelError.make("InvalidPrimitive", "incorrect Lean primitive: ByteArray")
+    }
+    let quot_count = 0u64
+    let i = 0u64
+    while i < env.decls.len() {
+        let d = env.decls[i]
+        if d.kind == DECL_QUOT {
+            let eq = env.find_decl_id(k.eq_ty)
+            if eq == NONE_U32 || env.decls[eq.to_u64()].block_order >= d.block_order
+                || (d.name != k.quot_ty && d.name != k.quot_mk && d.name != k.quot_lift && d.name != k.quot_ind)
+                || !matches_prelude(mut w, env, d.name) {
+                fail KernelError.make("InvalidQuot", "expected standard quotient primitives after Eq")
+            }
+            quot_count += 1
+        } else if d.kind == DECL_AXIOM {
+            let name = env.name_to_str(d.name)
+            if (name == "propext" || name == "Classical.choice" || name == "Quot.sound")
+                && !matches_prelude(mut w, env, d.name) {
+                fail KernelError.make("InvalidAxiom", "incorrect standard axiom: $name")
+            }
+        }
+        i += 1
+    }
+    if quot_count != 0 && quot_count != 4 {
+        fail KernelError.make("InvalidQuot", "incomplete quotient declarations")
+    }
+}

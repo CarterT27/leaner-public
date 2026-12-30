@@ -1,0 +1,2314 @@
+namespace leaner
+
+pub const DEFAULT_TC_DEPTH: u32 = 2500
+
+@derive(Copy, std.Eq)
+pub struct LocalDecl {
+    pub ty: u32,
+    pub val: u32, // NONE_U32 for binder FVar, ExprId for let-FVar
+}
+
+pub struct TypeChecker {
+    pub ls: LevelStore,
+    pub es: ExprStore,
+    pub locals: Vec<LocalDecl>,
+    pub max_block_order: u32,
+    pub whnf_cache: FlatMapU32,
+    pub whnf_core_cache: FlatMapU32,
+    pub infer_cache_check: FlatMapU32,
+    pub infer_cache_only: FlatMapU32,
+    pub def_eq_cache: FlatSetU64,
+    pub failure_cache: FlatSetU64,
+    pub nat_cache: FlatMapU32,
+    pub native_ops: FlatMapU32,
+    pub sd_cache: FlatMapU64U32,
+    pub unit_cache: FlatMapU32, // type -> whether it is unit-like
+    pub args_pool: Vec<u32>,
+    pub us_pool: Vec<u32>,
+    pub fvar_pool: Vec<u32>,
+    pub fvar_id_pool: Vec<u32>,
+    pub bi_pool: Vec<u8>,
+    pub max_depth: u32,
+    pub check_depth: u32,
+    pub window: Window, // see regions.blood
+}
+
+@derive(Copy, std.Eq)
+struct UnfoldInfo {
+    can_unfold: bool,
+    is_fvar: bool,
+    fvar_id: u32,
+    hint_kind: u8,
+    hint_height: u32,
+}
+
+pub fn TypeChecker.new(env: Env) -> TypeChecker {
+    TypeChecker {
+        ls: LevelStore.new(env),
+        es: ExprStore.new(env),
+        locals: Vec.with_capacity<LocalDecl>(64),
+        max_block_order: 0,
+        whnf_cache: FlatMapU32.new(1024, 32_768),
+        whnf_core_cache: FlatMapU32.new(1024, 16_384),
+        infer_cache_check: FlatMapU32.new(1024, 32_768),
+        infer_cache_only: FlatMapU32.new(1024, 32_768),
+        def_eq_cache: FlatSetU64.new(1024, 32_768),
+        failure_cache: FlatSetU64.new(512, 8192),
+        nat_cache: FlatMapU32.new(512, 8192),
+        native_ops: FlatMapU32.new(32, 32),
+        sd_cache: FlatMapU64U32.new(512, 32_768),
+        unit_cache: FlatMapU32.new(32, 1024),
+        args_pool: Vec.with_capacity<u32>(256),
+        us_pool: Vec.with_capacity<u32>(64),
+        fvar_pool: Vec.with_capacity<u32>(128),
+        fvar_id_pool: Vec.with_capacity<u32>(128),
+        bi_pool: Vec.with_capacity<u8>(128),
+        max_depth: DEFAULT_TC_DEPTH,
+        check_depth: 0,
+        window: Window.none(),
+    }
+}
+
+pub fn TypeChecker.reset(mut tc: TypeChecker, max_block_order: u32, _lparams: [u32]) {
+    tc.ls.reset()
+    tc.es.reset()
+    if tc.locals.len() > 4096 {
+        tc.locals = Vec.with_capacity<LocalDecl>(64)
+    } else {
+        tc.locals.clear()
+    }
+    tc.max_block_order = max_block_order
+    tc.whnf_cache.reset()
+    tc.whnf_core_cache.reset()
+    tc.infer_cache_check.reset()
+    tc.infer_cache_only.reset()
+    tc.def_eq_cache.reset()
+    tc.failure_cache.reset()
+    tc.nat_cache.reset()
+    tc.sd_cache.reset()
+    tc.unit_cache.reset()
+    tc.args_pool.clear()
+    tc.us_pool.clear()
+    tc.fvar_pool.clear()
+    tc.fvar_id_pool.clear()
+    tc.bi_pool.clear()
+    tc.check_depth = 0
+}
+
+// Pushes a local declaration and returns its fvar_id (index in tc.locals before push).
+// Locals are never popped while a declaration is checked: a reused fvar_id would make the
+// expression caches unsound.
+pub fn TypeChecker.push_local(mut tc: TypeChecker, _name: u32, ty: u32, val: u32) -> u32 {
+    let fvar_id = tc.locals.len().to_u32()
+    tc.locals.push(LocalDecl { ty, val })
+    fvar_id
+}
+
+@inline(always)
+fn def_eq_pair_key(t: u32, s: u32) -> u64 {
+    if t < s {
+        (t.to_u64() << 32) | s.to_u64()
+    } else {
+        (s.to_u64() << 32) | t.to_u64()
+    }
+}
+
+@inline(always)
+fn is_nat_lit_tag(tag: u8) -> bool {
+    tag == EXPR_LIT_NAT_SMALL || tag == EXPR_LIT_NAT_BIG
+}
+
+@inline(always)
+fn hint_rank(k: u8) -> u8 {
+    if k == HINT_ABBREV {
+        2
+    } else if k == HINT_REGULAR {
+        1
+    } else {
+        0
+    }
+}
+
+@inline(always)
+fn decl_lparams_view(env: Env, decl: DeclEntry) -> [u32] {
+    let start = decl.lparams_off.to_u64()
+    env.decl_lparams_pool.view_of()[start..start + decl.lparams_len.to_u64()]
+}
+
+fn TypeChecker.lookup_decl(tc: TypeChecker, env: Env, name_id: u32) -> DeclEntry fails { KernelError } {
+    let decl_id = env.find_decl_id(name_id)
+    if decl_id == NONE_U32 {
+        fail KernelError.make("UnknownConst", env.name_to_str(name_id))
+    }
+    let decl = env.decls[decl_id.to_u64()]
+    if decl.block_order > tc.max_block_order {
+        fail KernelError.make("ForwardRef", env.name_to_str(name_id))
+    }
+    decl
+}
+
+fn TypeChecker.get_local(tc: TypeChecker, fvar_id: u32) -> LocalDecl fails { KernelError } {
+    let idx = fvar_id.to_u64()
+    if idx >= tc.locals.len() {
+        fail KernelError.make("UnknownFVar", "free variable id out of bounds")
+    }
+    tc.locals[idx]
+}
+
+fn TypeChecker.levels_equiv(mut tc: TypeChecker, env: Env, id1: u32, id2: u32) -> bool {
+    if id1 == id2 {
+        return true
+    }
+    let n1 = tc.es.get(env, id1)
+    let n2 = tc.es.get(env, id2)
+    if n1.c != n2.c {
+        return false
+    }
+    let len = n1.c
+    for i in 0..len {
+        let u1 = tc.es.const_us_at(env, id1, i)
+        let u2 = tc.es.const_us_at(env, id2, i)
+        if !tc.ls.is_equiv(env, u1, u2) {
+            return false
+        }
+    }
+    true
+}
+
+fn TypeChecker.subst_decl_expr(mut tc: TypeChecker, env: Env, decl: DeclEntry, e: u32, const_id: u32) -> u32 fails { KernelError } {
+    let cn = tc.es.get(env, const_id)
+    let us_len = cn.c
+    if us_len != decl.lparams_len {
+        fail KernelError.make("UniverseMismatch", env.name_to_str(decl.name))
+    }
+    if us_len == 0 || !expr_has_param_univ(tc.es.get(env, e)) {
+        return e
+    }
+    let sd_key = (e.to_u64() << 32) | const_id.to_u64()
+    if tc.sd_cache.lookup(sd_key) is .Some(cached) {
+        return cached
+    }
+    let lparams = decl_lparams_view(env, decl)
+    let off = cn.b.to_u64()
+    let len = us_len.to_u64()
+    let is_base = const_id < tc.es.base_len
+    let all_id = for li in 0..len {
+        let u_id = if is_base { env.base_us_pool[off + li] } else { tc.es.scratch_us[off + li] }
+        let un = tc.ls.get(env, u_id)
+        if un.tag != LVL_PARAM || un.a != lparams[li] { break false }
+    } else { true }
+    if all_id {
+        tc.sd_cache.insert(sd_key, e)
+        return e
+    }
+    let res = if is_base {
+        tc.es.subst_level_params(mut tc.ls, env, e, lparams, env.base_us_pool.view_of()[off..off + len])
+    } else {
+        let base = tc.us_pool.len()
+        for i in 0..len {
+            tc.us_pool.push(tc.es.scratch_us[off + i])
+        }
+        let r = tc.es.subst_level_params(mut tc.ls, env, e, lparams, tc.us_pool.view_of()[base..base + len])
+        tc.us_pool.truncate(base)
+        r
+    }
+    tc.sd_cache.insert(sd_key, res)
+    res
+}
+
+// Leaves arguments in args_pool, which whnf_core_inner removes.
+fn TypeChecker.reduce_proj(
+    mut tc: TypeChecker,
+    env: Env,
+    type_name: u32,
+    idx: u32,
+    s: u32,
+    cheap: bool,
+) -> Option<u32> needs { Pages } fails { KernelError } {
+    let s_whnf = if cheap {
+        tc.whnf_core(env, s, cheap)?
+    } else {
+        tc.whnf(env, s)?
+    }
+    let sn = tc.es.get(env, s_whnf)
+    if sn.tag == EXPR_LIT_BYTES && type_name == env.known.byte_array && idx == 0 {
+        return .Some(tc.byte_array_data(env, s_whnf)?)
+    }
+    if sn.tag == EXPR_LIT_STR && env.format_version == "3.2.0" {
+        if type_name != env.known.string_ty || idx != 0 { return .None }
+        let raw = tc.es.lit_str_clone(env, s_whnf)
+        let hex = std.bytes.Bytes.new()
+        let alphabet = "0123456789abcdef"
+        for i in 0..raw.len() {
+            let b = raw.byte(i).to_u64()
+            hex.push_byte(alphabet.byte(b >> 4))
+            hex.push_byte(alphabet.byte(b & 15))
+        }
+        let text = try { hex.to_str()? } catch { _ => { fail KernelError.make("InternalError", "invalid hex") } }
+        return .Some(tc.es.mk_lit_bytes(move text))
+    }
+    if sn.tag == EXPR_LIT_STR {
+        let .Some(sc) = string_lit_to_ctor(mut tc.es, tc.ls, env, s_whnf) else { return .None }
+        s_whnf = tc.whnf(env, sc)?
+    }
+    let base = tc.args_pool.len()
+    let head = tc.es.unwind_app(env, s_whnf, mut tc.args_pool)
+    let alen = tc.args_pool.len() - base
+    let hn = tc.es.get(env, head)
+    if hn.tag != EXPR_CONST {
+        return .None
+    }
+    let decl_id = env.find_decl_id(hn.a)
+    if decl_id == NONE_U32 {
+        return .None
+    }
+    let decl = env.decls[decl_id.to_u64()]
+    if decl.block_order > tc.max_block_order {
+        fail KernelError.make("ForwardRef", env.name_to_str(hn.a))
+    }
+    if decl.kind != DECL_CTOR {
+        return .None
+    }
+    let cinfo = env.ctor_infos[decl.aux_idx.to_u64()]
+    if cinfo.induct != type_name {
+        return .None
+    }
+    if alen != (cinfo.num_params + cinfo.num_fields).to_u64() {
+        return .None
+    }
+    if idx >= cinfo.num_fields {
+        return .None
+    }
+    .Some(tc.args_pool[base + (cinfo.num_params + idx).to_u64()])
+}
+
+// The constructor `name`, its number of universe parameters, and whether its type has eta,
+// if both may be used here.
+fn TypeChecker.find_ctor(tc: TypeChecker, env: Env, name: u32) -> Option<(CtorInfo, u32, bool)> {
+    let ctor_id = env.find_decl_id(name)
+    if ctor_id == NONE_U32 { return .None }
+    let ctor = env.decls[ctor_id.to_u64()]
+    if ctor.block_order > tc.max_block_order || ctor.kind != DECL_CTOR { return .None }
+    let cinfo = env.ctor_infos[ctor.aux_idx.to_u64()]
+    let ind_id = env.find_decl_id(cinfo.induct)
+    if ind_id == NONE_U32 { return .None }
+    let ind = env.decls[ind_id.to_u64()]
+    if ind.block_order > tc.max_block_order || ind.kind != DECL_IND { return .None }
+    .Some((cinfo, ctor.lparams_len, env.ind_infos[ind.aux_idx.to_u64()].has_eta))
+}
+
+// The constant `name` at the universe levels of the constant `like`.
+fn TypeChecker.const_like(mut tc: TypeChecker, env: Env, name: u32, like: u32) -> u32 {
+    if like < tc.es.base_len {
+        let n = tc.es.get(env, like)
+        let off = n.b.to_u64()
+        return tc.es.mk_const(tc.ls, env, name, env.base_us_pool.view_of()[off..off + n.c.to_u64()])
+    }
+    let base = tc.us_pool.len()
+    tc.es.copy_const_us(env, like, mut tc.us_pool)
+    let c = tc.es.mk_const(tc.ls, env, name, tc.us_pool.view_of()[base..tc.us_pool.len()])
+    tc.us_pool.truncate(base)
+    c
+}
+
+fn TypeChecker.to_cnstr_when_k(
+    mut tc: TypeChecker,
+    env: Env,
+    rule: RecRule,
+    major: u32,
+) -> Option<u32> needs { Pages } fails { KernelError } {
+    if rule.nfields != 0 {
+        return .None
+    }
+    let (cinfo, n_levels, _) = match tc.find_ctor(env, rule.ctor) {
+        .Some(found) => found,
+        .None => { return .None },
+    }
+    let major_ty_raw = tc.infer_type(env, major, true)?
+    let major_ty = tc.whnf(env, major_ty_raw)?
+    let mbase = tc.args_pool.len()
+    let mhead = tc.es.unwind_app(env, major_ty, mut tc.args_pool)
+    let mlen = tc.args_pool.len() - mbase
+    let mhn = tc.es.get(env, mhead)
+    if mhn.tag != EXPR_CONST || mhn.a != cinfo.induct {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    if mhn.c != n_levels {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    if mlen < cinfo.num_params.to_u64() {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    let ctor_head = tc.const_like(env, rule.ctor, mhead)
+    let new_major = tc.es.mk_app_n(env, ctor_head, tc.args_pool.view_of()[mbase..mbase + cinfo.num_params.to_u64()])
+    tc.args_pool.truncate(mbase)
+    let new_major_ty = tc.infer_type(env, new_major, true)?
+    if tc.is_def_eq(env, major_ty, new_major_ty)? {
+        .Some(new_major)
+    } else {
+        .None
+    }
+}
+
+fn TypeChecker.to_cnstr_when_structure(
+    mut tc: TypeChecker,
+    env: Env,
+    rec_decl: DeclEntry,
+    rule: RecRule,
+    major: u32,
+) -> Option<u32> needs { Pages } fails { KernelError } {
+    let (cinfo, n_levels, has_eta) = match tc.find_ctor(env, rule.ctor) {
+        .Some(found) => found,
+        .None => { return .None },
+    }
+    if !has_eta {
+        return .None
+    }
+    let major_ty_raw = tc.infer_type(env, major, true)?
+    let major_ty = tc.whnf(env, major_ty_raw)?
+    let mbase = tc.args_pool.len()
+    let mhead = tc.es.unwind_app(env, major_ty, mut tc.args_pool)
+    let mlen = tc.args_pool.len() - mbase
+    let mhn = tc.es.get(env, mhead)
+    if mhn.tag != EXPR_CONST || mhn.a != cinfo.induct {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    if mhn.c != n_levels {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    if mlen != cinfo.num_params.to_u64() {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    if !env.expands_proofs(rec_decl) && tc.is_prop(env, major_ty)? {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    let ctor_head = tc.const_like(env, rule.ctor, mhead)
+    let res = tc.es.mk_app_n(env, ctor_head, tc.args_pool.view_of()[mbase..mbase + mlen])
+    tc.args_pool.truncate(mbase)
+    for j in 0..cinfo.num_fields {
+        let proj_j = tc.es.mk_proj(env, cinfo.induct, j, major)
+        res = tc.es.mk_app(env, res, proj_j)
+    }
+    .Some(res)
+}
+
+// Whether `e` is the constant `name`, applied to any number of arguments.
+fn TypeChecker.is_app_of(tc: TypeChecker, env: Env, e: u32, name: u32) -> bool {
+    let (head, _) = tc.es.peek_app_head(env, e)
+    let n = tc.es.get(env, head)
+    n.tag == EXPR_CONST && n.a == name
+}
+
+fn TypeChecker.reduce_recursor(
+    mut tc: TypeChecker,
+    env: Env,
+    rec_decl: DeclEntry,
+    rec_head: u32,
+    args_base: u64,
+    args_len: u64,
+    cheap: bool,
+) -> Option<u32> needs { Pages } fails { KernelError } {
+    let rinfo = env.rec_infos[rec_decl.aux_idx.to_u64()]
+    let prefix_len = (rinfo.num_params + rinfo.num_motives + rinfo.num_minors).to_u64()
+    let major_idx = prefix_len + rinfo.num_indices.to_u64()
+    if args_len <= major_idx {
+        return .None
+    }
+    let major = tc.args_pool[args_base + major_idx]
+    let rule_idx = NONE_U32
+    if rinfo.rules_len == 1 {
+        let rule = env.rec_rules[rinfo.rules_off.to_u64()]
+        // Fast path if major is already the constructor
+        let found = tc.is_app_of(env, major, rule.ctor)
+        // K-like reduction
+        if !found && rinfo.k {
+            if tc.to_cnstr_when_k(env, rule, major)? is .Some(mk) {
+                major = mk
+                found = true
+            }
+        }
+        // Structure eta reduction BEFORE full whnf of major (avoids unfolding huge
+        // definitions like Poly.cancelAux when eliminating a non-Prop structure).
+        if !found {
+            // Try cheap whnf first to expose a constructor directly without unfolding defs
+            let m_cheap = tc.whnf_core(env, major, true)?
+            if tc.is_app_of(env, m_cheap, rule.ctor) {
+                major = m_cheap
+                found = true
+            } else if tc.to_cnstr_when_structure(env, rec_decl, rule, m_cheap)? is .Some(mk) {
+                major = mk
+                found = true
+            }
+        }
+        if found { rule_idx = rinfo.rules_off }
+    }
+
+    if rule_idx == NONE_U32 {
+        major = if cheap {
+            tc.whnf_core(env, major, cheap)?
+        } else if rinfo.rules_len == 2 {
+            tc.whnf_until(env, major, false, true)?
+        } else {
+            tc.whnf(env, major)?
+        }
+        let mwn = tc.es.get(env, major)
+        if is_nat_lit_tag(mwn.tag) {
+            let .Some(nc) = nat_lit_to_ctor(mut tc.es, tc.ls, env, major) else { return .None }
+            major = nc
+        } else if mwn.tag == EXPR_LIT_STR {
+            let .Some(sc) = string_lit_to_ctor(mut tc.es, tc.ls, env, major) else { return .None }
+            major = tc.whnf(env, sc)?
+        }
+    }
+
+    let mbase = tc.args_pool.len()
+    let mhead = tc.es.unwind_app(env, major, mut tc.args_pool)
+    let mlen = tc.args_pool.len() - mbase
+    let mhn = tc.es.get(env, mhead)
+    if mhn.tag != EXPR_CONST {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+
+    if rule_idx == NONE_U32 {
+        for j in 0..rinfo.rules_len {
+            let cand_idx = rinfo.rules_off + j
+            if env.rec_rules[cand_idx.to_u64()].ctor == mhn.a {
+                rule_idx = cand_idx
+                break
+            }
+        }
+    }
+    if rule_idx == NONE_U32 {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    let rule = env.rec_rules[rule_idx.to_u64()]
+    let ctor_decl = tc.lookup_decl(env, mhn.a)?
+    if ctor_decl.kind != DECL_CTOR {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    let cinfo = env.ctor_infos[ctor_decl.aux_idx.to_u64()]
+    if cinfo.num_fields != rule.nfields {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+    if mlen != (cinfo.num_params + cinfo.num_fields).to_u64() {
+        tc.args_pool.truncate(mbase)
+        return .None
+    }
+
+    let rhs = tc.subst_decl_expr(env, rec_decl, tc.window.rule(env, rule_idx).rhs, rec_head)?
+    let res = tc.es.mk_app_n(env, rhs, tc.args_pool.view_of()[args_base..args_base + prefix_len])
+    if rule.nfields > 0 {
+        let fields_start = mbase + mlen - rule.nfields.to_u64()
+        res = tc.es.mk_app_n(env, res, tc.args_pool.view_of()[fields_start..mbase + mlen])
+    }
+    if major_idx + 1 < args_len {
+        res = tc.es.mk_app_n(env, res, tc.args_pool.view_of()[args_base + major_idx + 1..args_base + args_len])
+    }
+    tc.args_pool.truncate(mbase)
+    .Some(res)
+}
+
+// The arguments of a standard `Nat` operation applied to exactly two.
+fn TypeChecker.native_nat_args(mut tc: TypeChecker, env: Env, e: u32, op: u32) -> Option<(u32, u32)> needs { Pages } {
+    let n = tc.es.get(env, e)
+    if n.tag != EXPR_APP || op == NONE_U32 { return .None }
+    let f = tc.es.get(env, n.a)
+    if f.tag != EXPR_APP { return .None }
+    let h = tc.es.get(env, f.a)
+    if h.tag != EXPR_CONST || h.a != op || h.c != 0 || !tc.native_op_enabled(env, op) { return .None }
+    .Some((f.b, n.b))
+}
+
+// The literal `e` reduces to. Successors and additions are peeled in a loop,
+// since a counter may be hundreds of thousands of them deep. That costs a word
+// each instead of several stack frames.
+fn TypeChecker.whnf_to_nat(mut tc: TypeChecker, env: Env, e: u32) -> Option<NatVal> needs { Pages } fails { KernelError } {
+    if tc.nat_cache.lookup(e) is .Some(cached) {
+        if cached == NONE_U32 { return .None }
+        return .Some(tc.lit_nat(env, cached))
+    }
+    let steps: Vec<u64> = [] // a peeled term, and the literal it adds to the next
+    let cur = e
+    let base = NONE_U32
+    loop {
+        if tc.nat_cache.lookup(cur) is .Some(cached) {
+            base = cached
+            break
+        }
+        let w = cur
+        if !tc.is_nat_succ(env, cur) { w = tc.whnf_until(env, cur, true, false)? }
+        let wn = tc.es.get(env, w)
+        if is_nat_lit_tag(wn.tag) {
+            base = w
+            break
+        }
+        if wn.tag == EXPR_CONST && wn.a == env.known.nat_zero && wn.a != NONE_U32 && wn.c == 0 {
+            base = tc.es.mk_lit_nat_u64(0)
+            break
+        }
+        if tc.is_nat_succ(env, w) {
+            steps.push(unpack_u64(cur, tc.es.mk_lit_nat_u64(1)))
+            cur = wn.b
+            continue
+        }
+        let next = NONE_U32
+        if tc.native_nat_args(env, w, env.known.nat_add) is .Some(args) {
+            if tc.nat_addend(env, args.1)? is .Some(v) {
+                steps.push(unpack_u64(cur, nat_to_expr(mut tc.es, move v)))
+                next = args.0
+            }
+        }
+        if next == NONE_U32 { break }
+        cur = next
+    }
+    if base == NONE_U32 {
+        tc.nat_cache.insert(cur, NONE_U32)
+        for st in steps { tc.nat_cache.insert(pack_u64_lo(st), NONE_U32) }
+        return .None
+    }
+    tc.nat_cache.insert(cur, base)
+    let val = tc.lit_nat(env, base)
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        val = NatVal.add(val, tc.lit_nat(env, pack_u64_hi(steps[i])))
+        let v = val.clone()
+        tc.nat_cache.insert(pack_u64_lo(steps[i]), nat_to_expr(mut tc.es, move v))
+    }
+    .Some(move val)
+}
+
+const MAX_SCRATCH_NODES: u64 = 20_000_000
+
+// Counts a recursive call, if the memory and depth limits allow one more.
+@inline(always)
+fn TypeChecker.enter(mut tc: TypeChecker) -> bool {
+    if tc.es.scratch.len() > MAX_SCRATCH_NODES || tc.check_depth > tc.max_depth { return false }
+    tc.check_depth += 1
+    true
+}
+
+// Apart from `enter` to keep the text out of the frames of its callers, which deep terms nest.
+@inline(never)
+fn TypeChecker.limit_error(tc: TypeChecker, name: str) -> KernelError {
+    if tc.es.scratch.len() > MAX_SCRATCH_NODES {
+        KernelError.make("MemoryLimit", "expression scratch exceeded 20M nodes in $name")
+    } else {
+        KernelError.make("ResourceLimit", "max typechecker recursion depth exceeded")
+    }
+}
+
+// `whnf_to_nat` one level down, counted against the depth limit.
+fn TypeChecker.nat_addend(mut tc: TypeChecker, env: Env, e: u32) -> Option<NatVal> needs { Pages } fails { KernelError } {
+    if !tc.enter() { fail tc.limit_error("whnf_to_nat") }
+    let res = try { tc.whnf_to_nat(env, e)? } catch {
+        err => { tc.check_depth -= 1; fail err }
+    }
+    tc.check_depth -= 1
+    move res
+}
+
+fn TypeChecker.lit_nat(tc: TypeChecker, env: Env, e: u32) -> NatVal {
+    let n = tc.es.get(env, e)
+    if n.tag == EXPR_LIT_NAT_SMALL { NatVal.from_u64(unpack_u64(n.a, n.b)) }
+        else { NatVal.from_big(tc.es.lit_big_nat_clone(env, e)) }
+}
+
+// Whether `e` is a local without a value, which reduces to nothing else.
+fn TypeChecker.is_opaque_local(tc: TypeChecker, env: Env, e: u32) -> bool {
+    let n = tc.es.get(env, e)
+    n.tag == EXPR_FVAR && n.a.to_u64() < tc.locals.len() && tc.locals[n.a.to_u64()].val == NONE_U32
+}
+
+// Whether `e` is `Nat.beq` with a local for an argument. The standard `Nat.beq` looks at
+// both arguments before it gives a Boolean, so it reduces to neither of them.
+fn TypeChecker.is_stuck_beq(mut tc: TypeChecker, env: Env, e: u32) -> bool needs { Pages } {
+    if tc.native_nat_args(env, e, env.known.nat_beq) is .Some(args) {
+        return tc.is_opaque_local(env, args.0) || tc.is_opaque_local(env, args.1)
+    }
+    false
+}
+
+// Compares `a + k` with `a + l` by the numerals k and l: 1 if equal, 2 if not, 0 if this is
+// not their form. The sums need not be computed, and `a` may be costly.
+fn TypeChecker.def_eq_sums(mut tc: TypeChecker, env: Env, t: u32, s: u32) -> u8 needs { Pages } fails { KernelError } {
+    if tc.native_nat_args(env, t, env.known.nat_add) is .Some(x) {
+        if tc.native_nat_args(env, s, env.known.nat_add) is .Some(y) {
+            if x.0 != y.0 && !tc.es.expr_alpha_eq_fast(tc.ls, env, x.0, y.0) { return 0 }
+            if expr_has_fvar(tc.es.get(env, x.1)) || expr_has_fvar(tc.es.get(env, y.1)) { return 0 }
+            // Before they are computed: they may be equal as they are, and cost too much.
+            if tc.is_def_eq(env, x.1, y.1)? { return 1 }
+            if tc.nat_addend(env, x.1)? is .Some(k) {
+                if tc.nat_addend(env, y.1)? is .Some(l) {
+                    return if NatVal.eq(k, l) { 1 } else { 2 }
+                }
+            }
+        }
+    }
+    0
+}
+
+// Whether `e` is syntactically `Nat.succ x`.
+fn TypeChecker.is_nat_succ(tc: TypeChecker, env: Env, e: u32) -> bool {
+    let n = tc.es.get(env, e)
+    if n.tag != EXPR_APP || env.known.nat_succ == NONE_U32 { return false }
+    let f = tc.es.get(env, n.a)
+    f.tag == EXPR_CONST && f.a == env.known.nat_succ && f.c == 0
+}
+
+// Whether `e`, which did not reduce, is a power of two literals.
+fn TypeChecker.is_huge_pow(mut tc: TypeChecker, env: Env, e: u32) -> bool needs { Pages } fails { KernelError } {
+    if tc.native_nat_args(env, e, env.known.nat_pow) is .Some(args) {
+        return tc.whnf_to_nat(env, args.0)? is .Some(_) && tc.whnf_to_nat(env, args.1)? is .Some(_)
+    }
+    false
+}
+
+// Whether `e` is a power that must exceed the literal `lit`. Such a power may be
+// far too large to compute, and unfolding it instead would count down from the
+// exponent. This only ever shows that two terms differ.
+fn TypeChecker.pow_exceeds(mut tc: TypeChecker, env: Env, e: u32, lit: u32) -> bool needs { Pages } fails { KernelError } {
+    let ln = tc.es.get(env, lit)
+    if !is_nat_lit_tag(ln.tag) && ln.tag != EXPR_CONST { return false }
+    if tc.native_nat_args(env, e, env.known.nat_pow) is .Some(args) {
+        if try_expr_to_nat(tc.es, env, lit) is .Some(k) {
+            if tc.whnf_to_nat(env, args.0)? is .Some(a) {
+                if tc.whnf_to_nat(env, args.1)? is .Some(b) {
+                    return nat_pow_exceeds(a, b, k)
+                }
+            }
+        }
+    }
+    false
+}
+
+// Where a quotient primitive takes the `Quot.mk` that it reduces on, past all arguments if it
+// does not reduce. `Quot.ind` makes proofs, and only a recursor that reduces its major premise
+// looks inside one. From 4.37 on Lean's recursors leave proofs alone (inductive_reduce_rec in
+// kernel/inductive.h), so the rule is for the versions before.
+fn quot_major_idx(env: Env, quot_kind: u8) -> u64 {
+    if quot_kind == QUOT_LIFT { return 5 }
+    if quot_kind == QUOT_IND && env.format_version != "3.2.0" && env.lean_minor < 37 { return 4 }
+    NONE_U32.to_u64()
+}
+
+fn TypeChecker.whnf_core_inner(
+    mut tc: TypeChecker,
+    env: Env,
+    e: u32,
+    cheap: bool,
+    stop_at_add: bool, // return a native addition instead of computing it
+) -> u32 needs { Pages } fails { KernelError } {
+    let base = tc.args_pool.len()
+    let cur = e
+    loop {
+        tc.args_pool.truncate(base)
+        let n = tc.es.get(env, cur)
+        if n.tag == EXPR_LET {
+            cur = tc.es.instantiate_one(env, n.d, n.c)
+            continue
+        }
+        if n.tag == EXPR_PROJ {
+            match tc.reduce_proj(env, n.a, n.b, n.c, cheap)? {
+                .Some(r) => {
+                    cur = r
+                    continue
+                },
+                .None => { return cur },
+            }
+        }
+        if n.tag != EXPR_APP {
+            return cur
+        }
+        let head = tc.es.unwind_app(env, cur, mut tc.args_pool)
+        let alen = tc.args_pool.len() - base
+        let orig_head = head
+        let hn = tc.es.get(env, head)
+        if hn.tag == EXPR_LET || hn.tag == EXPR_PROJ {
+            head = tc.whnf_core(env, head, cheap)?
+            hn = tc.es.get(env, head)
+            if hn.tag == EXPR_APP {
+                // The arguments may complete a partial application. A head that is reduced
+                // already comes back unchanged, so this ends.
+                cur = tc.es.mk_app_n(env, head, tc.args_pool.view_of()[base..base + alen])
+                continue
+            }
+        }
+        // Beta reduction
+        if hn.tag == EXPR_LAM {
+            let consumed = 0u64
+            let lam_body = head
+            while consumed < alen {
+                let ln = tc.es.get(env, lam_body)
+                if ln.tag == EXPR_LAM {
+                    lam_body = ln.c
+                    consumed += 1
+                } else {
+                    break
+                }
+            }
+            let reduced = tc.es.instantiate_rev(env, lam_body, tc.args_pool.view_of()[base..base + consumed])
+            if consumed < alen {
+                reduced = tc.es.mk_app_n(env, reduced, tc.args_pool.view_of()[base + consumed..base + alen])
+            }
+            cur = reduced
+            continue
+        }
+        // Constant reduction (Nat ops, recursors, quotients)
+        if hn.tag == EXPR_CONST {
+            let decl = tc.lookup_decl(env, hn.a)?
+            // Recursor reduction
+            if decl.kind == DECL_REC {
+                if tc.reduce_recursor(env, decl, head, base, alen, cheap)? is .Some(r) {
+                    cur = r
+                    continue
+                }
+            } else if decl.kind == DECL_QUOT && quot_major_idx(env, decl.quot_kind) < alen {
+                // Quot.lift {α} {r} {β} f h (Quot.mk _ _ a) -> f a, and
+                // Quot.ind {α} {r} {β} f (Quot.mk _ _ a) -> f a
+                let major_idx = quot_major_idx(env, decl.quot_kind)
+                let q = tc.args_pool[base + major_idx]
+                let q_w = if cheap { tc.whnf_core(env, q, cheap)? } else { tc.whnf(env, q)? }
+                let (qhead, qlen) = tc.es.peek_app_head(env, q_w)
+                let qhn = tc.es.get(env, qhead)
+                if qhn.tag == EXPR_CONST && env.known.quot_mk != NONE_U32 && qhn.a == env.known.quot_mk && qlen == 3 {
+                    let next = tc.es.mk_app(env, tc.args_pool[base + 3], tc.es.get(env, q_w).b)
+                    if alen > major_idx + 1 {
+                        next = tc.es.mk_app_n(env, next, tc.args_pool.view_of()[base + major_idx + 1..base + alen])
+                    }
+                    cur = next
+                    continue
+                }
+            } else if hn.c == 0 && decl.kind != DECL_CTOR && decl.kind != DECL_IND && decl.kind != DECL_THM {
+                if env.format_version == "3.2.0" && ((alen == 1 && hn.a == env.known.byte_size)
+                    || (alen == 2 && hn.a == env.known.byte_get)) && tc.native_op_enabled(env, hn.a) {
+                    let arg = tc.whnf(env, tc.args_pool[base])?
+                    if tc.es.get(env, arg).tag == EXPR_LIT_BYTES {
+                        let hex = tc.es.lit_str_clone(env, arg)
+                        if alen == 1 {
+                            cur = tc.es.mk_lit_nat_u64(hex.len() / 2)
+                            continue
+                        }
+                        if tc.whnf_to_nat(env, tc.args_pool[base + 1])? is .Some(idx) {
+                            let value = if idx.is_big || idx.small >= hex.len() / 2 { 0 }
+                                else { byte_value(hex, idx.small) }
+                            cur = tc.es.mk_lit_nat_u64(value)
+                            continue
+                        }
+                    }
+                }
+                if stop_at_add && alen == 2 && hn.a == env.known.nat_add && tc.native_op_enabled(env, hn.a) {
+                    // The caller adds up the arguments.
+                } else if alen >= 2 && is_kernel_nat_binary_op(env, hn.a)
+                    && !tc.is_opaque_local(env, tc.args_pool[base]) && !tc.is_opaque_local(env, tc.args_pool[base + 1])
+                    && tc.native_op_enabled(env, hn.a) {
+                    // A local is no literal, and the other argument may be costly to compute.
+                    let v0_opt = tc.whnf_to_nat(env, tc.args_pool[base])?
+                    if v0_opt is .Some(v0) {
+                        let v1_opt = tc.whnf_to_nat(env, tc.args_pool[base + 1])?
+                        if v1_opt is .Some(v1) {
+                            if reduce_nat_binary(mut tc.es, tc.ls, env, hn.a, v0, v1) is .Some(r) {
+                                let next = r
+                                if alen > 2 {
+                                    next = tc.es.mk_app_n(env, next, tc.args_pool.view_of()[base + 2..base + alen])
+                                }
+                                cur = next
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if head != orig_head {
+            let out = tc.es.mk_app_n(env, head, tc.args_pool.view_of()[base..base + alen])
+            tc.args_pool.truncate(base)
+            return out
+        }
+        tc.args_pool.truncate(base)
+        return cur
+    }
+}
+
+pub fn TypeChecker.whnf_core(
+    mut tc: TypeChecker,
+    env: Env,
+    e: u32,
+    cheap: bool,
+) -> u32 needs { Pages } fails { KernelError } {
+    tc.whnf_core_until(env, e, cheap, false)?
+}
+
+// `whnf_core`, or with `stop_at_add` just far enough to expose a native addition.
+fn TypeChecker.whnf_core_until(
+    mut tc: TypeChecker,
+    env: Env,
+    e: u32,
+    cheap: bool,
+    stop_at_add: bool,
+) -> u32 needs { Pages } fails { KernelError } {
+    let tag = tc.es.get(env, e).tag
+    if tag != EXPR_APP && tag != EXPR_LET && tag != EXPR_PROJ {
+        return e
+    }
+    if cheap {
+        if tc.whnf_core_cache.lookup(e) is .Some(cached) {
+            return cached
+        }
+    }
+    if !tc.enter() { fail tc.limit_error("whnf_core") }
+    let saved_args = tc.args_pool.len()
+    let res: Result<u32, KernelError> = try {
+        .Ok(tc.whnf_core_inner(env, e, cheap, stop_at_add)?)
+    } catch {
+        err => .Err(err),
+    }
+    tc.args_pool.truncate(saved_args)
+    tc.check_depth -= 1
+    match res {
+        .Ok(v) => {
+            if cheap && !(stop_at_add && tc.native_nat_args(env, v, env.known.nat_add) is .Some(_)) {
+                tc.whnf_core_cache.insert(e, v)
+            }
+            v
+        },
+        .Err(err) => fail err,
+    }
+}
+
+// The type of `decl`, and the value of one that has one. With regions they may have to be
+// made first.
+fn TypeChecker.type_of(mut tc: TypeChecker, env: Env, decl: DeclEntry) -> u32 needs { Pages } {
+    if decl.type_expr != NONE_U32 { decl.type_expr } else { tc.window.type_of(env, env.find_decl_id(decl.name)) }
+}
+
+fn TypeChecker.value_of(mut tc: TypeChecker, env: Env, decl: DeclEntry) -> u32 needs { Pages } {
+    if decl.value_expr != NONE_U32 { decl.value_expr } else { tc.window.value_of(env, env.find_decl_id(decl.name)) }
+}
+
+// Theorems unfold too: a proof that `And.rec` or `Acc.rec` is stuck on may have a
+// constructor underneath. Comparison leaves them alone, see `get_unfold_info`.
+fn TypeChecker.unfold_definition(mut tc: TypeChecker, env: Env, e: u32) -> Option<u32> needs { Pages } fails { KernelError } {
+    let n = tc.es.get(env, e)
+    if n.tag == EXPR_FVAR {
+        let loc = tc.get_local(n.a)?
+        if loc.val != NONE_U32 {
+            return .Some(loc.val)
+        }
+        return .None
+    }
+    if n.tag == EXPR_CONST {
+        let decl = tc.lookup_decl(env, n.a)?
+        if decl.kind == DECL_DEF || decl.kind == DECL_THM {
+            return .Some(tc.subst_decl_expr(env, decl, tc.value_of(env, decl), e)?)
+        }
+        return .None
+    }
+    if n.tag == EXPR_APP {
+        let base = tc.args_pool.len()
+        let head = tc.es.unwind_app(env, e, mut tc.args_pool)
+        let end = tc.args_pool.len()
+        let hn = tc.es.get(env, head)
+        if hn.tag == EXPR_FVAR {
+            let loc = tc.get_local(hn.a)?
+            if loc.val != NONE_U32 {
+                let out = tc.es.mk_app_n(env, loc.val, tc.args_pool.view_of()[base..end])
+                tc.args_pool.truncate(base)
+                return .Some(out)
+            }
+            tc.args_pool.truncate(base)
+            return .None
+        }
+        if hn.tag == EXPR_CONST {
+            let decl = tc.lookup_decl(env, hn.a)?
+            if decl.kind == DECL_DEF || decl.kind == DECL_THM {
+                let body = tc.subst_decl_expr(env, decl, tc.value_of(env, decl), head)?
+                let out = tc.es.mk_app_n(env, body, tc.args_pool.view_of()[base..end])
+                tc.args_pool.truncate(base)
+                return .Some(out)
+            }
+            tc.args_pool.truncate(base)
+            return .None
+        }
+        tc.args_pool.truncate(base)
+    }
+    .None
+}
+
+pub fn TypeChecker.whnf(mut tc: TypeChecker, env: Env, e: u32) -> u32 needs { Pages } fails { KernelError } {
+    tc.whnf_until(env, e, false, false)?
+}
+
+// `whnf`, or with `stop_at_add` just far enough to expose a native addition. For
+// `stuck_beq`, a `Nat.beq` that cannot become a Boolean is the end.
+fn TypeChecker.whnf_until(mut tc: TypeChecker, env: Env, e: u32, stop_at_add: bool, stuck_beq: bool) -> u32 needs { Pages } fails { KernelError } {
+    let n0 = tc.es.get(env, e)
+    if n0.tag == EXPR_BVAR
+        || n0.tag == EXPR_SORT
+        || n0.tag == EXPR_LAM
+        || n0.tag == EXPR_FORALL
+        || n0.tag == EXPR_LIT_NAT_SMALL
+        || n0.tag == EXPR_LIT_NAT_BIG
+        || n0.tag == EXPR_LIT_STR || n0.tag == EXPR_LIT_BYTES
+    {
+        return e
+    }
+    if tc.whnf_cache.lookup(e) is .Some(cached) {
+        return cached
+    }
+    if !tc.enter() { fail tc.limit_error("whnf") }
+    let saved_args = tc.args_pool.len()
+    let stopped = false
+    let res: Result<u32, KernelError> = try {
+        let cur = e
+        loop {
+            cur = tc.whnf_core_inner(env, cur, false, stop_at_add)?
+            if stop_at_add && tc.native_nat_args(env, cur, env.known.nat_add) is .Some(_) {
+                stopped = true
+                break
+            }
+            if stuck_beq && tc.is_stuck_beq(env, cur) {
+                stopped = true
+                break
+            }
+            let .Some(next) = tc.unfold_definition(env, cur)? else { break }
+            cur = next
+        }
+        .Ok(cur)
+    } catch {
+        err => .Err(err),
+    }
+    tc.args_pool.truncate(saved_args)
+    tc.check_depth -= 1
+    match res {
+        .Ok(v) => {
+            if !stopped { tc.whnf_cache.insert(e, v) }
+            v
+        },
+        .Err(err) => fail err,
+    }
+}
+
+pub fn TypeChecker.ensure_sort(mut tc: TypeChecker, env: Env, e: u32) -> u32 needs { Pages } fails { KernelError } {
+    let n = tc.es.get(env, e)
+    if n.tag == EXPR_SORT {
+        return n.a
+    }
+    let w = tc.whnf(env, e)?
+    let wn = tc.es.get(env, w)
+    if wn.tag == EXPR_SORT {
+        return wn.a
+    }
+    fail KernelError.make("SortExpected", "expected a sort (Type or Prop)")
+}
+
+pub fn TypeChecker.ensure_forall(mut tc: TypeChecker, env: Env, e: u32) -> u32 needs { Pages } fails { KernelError } {
+    let n = tc.es.get(env, e)
+    if n.tag == EXPR_FORALL {
+        return e
+    }
+    let w = tc.whnf(env, e)?
+    let wn = tc.es.get(env, w)
+    if wn.tag == EXPR_FORALL {
+        return w
+    }
+    fail KernelError.make("FunctionExpected", "expected a function (forall) type")
+}
+
+pub fn TypeChecker.is_prop(mut tc: TypeChecker, env: Env, ty: u32) -> bool needs { Pages } fails { KernelError } {
+    if tc.es.get(env, ty).tag == EXPR_SORT {
+        return false
+    }
+    let s = tc.whnf(env, tc.infer_type(env, ty, true)?)?
+    let n = tc.es.get(env, s)
+    n.tag == EXPR_SORT && tc.ls.is_zero(env, n.a)
+}
+
+// Whether `ty`, the type of a structure to project from, is a proposition. Its universe
+// must be known. One that is stuck on a proof may equal Prop by another route, and then
+// a projection could tell two equal proofs apart.
+fn TypeChecker.struct_is_prop(mut tc: TypeChecker, env: Env, ty: u32) -> bool needs { Pages } fails { KernelError } {
+    let s = tc.whnf(env, tc.infer_type(env, ty, true)?)?
+    let n = tc.es.get(env, s)
+    if n.tag != EXPR_SORT {
+        fail KernelError.make("InvalidProj", "cannot project from a structure whose universe is not known")
+    }
+    tc.ls.is_zero(env, n.a)
+}
+
+fn TypeChecker.infer_type_proj(
+    mut tc: TypeChecker,
+    env: Env,
+    type_name: u32,
+    idx: u32,
+    s: u32,
+    infer_only: bool,
+) -> u32 needs { Pages } fails { KernelError } {
+    let s_ty_raw = tc.infer_type(env, s, infer_only)?
+    let s_ty = tc.whnf(env, s_ty_raw)?
+    let base = tc.args_pool.len()
+    let head = tc.es.unwind_app(env, s_ty, mut tc.args_pool)
+    let alen = tc.args_pool.len() - base
+    let hn = tc.es.get(env, head)
+    if hn.tag != EXPR_CONST || hn.a != type_name {
+        fail KernelError.make("InvalidProj", env.name_to_str(type_name))
+    }
+    let ind_decl = tc.lookup_decl(env, type_name)?
+    if ind_decl.kind != DECL_IND {
+        fail KernelError.make("InvalidProj", env.name_to_str(type_name))
+    }
+    let ind_info = env.ind_infos[ind_decl.aux_idx.to_u64()]
+    if !ind_info.has_projections {
+        fail KernelError.make("InvalidProj", env.name_to_str(type_name))
+    }
+    if alen != ind_info.num_params.to_u64() + ind_info.num_indices.to_u64() {
+        fail KernelError.make("InvalidProj", env.name_to_str(type_name))
+    }
+    if hn.c != ind_decl.lparams_len {
+        fail KernelError.make("UniverseMismatch", env.name_to_str(type_name))
+    }
+    let ctor_name = env.decl_names_pool[ind_info.ctors_off.to_u64()]
+    let ctor_decl = tc.lookup_decl(env, ctor_name)?
+    if ctor_decl.kind != DECL_CTOR {
+        fail KernelError.make("InvalidProj", env.name_to_str(type_name))
+    }
+    let cinfo = env.ctor_infos[ctor_decl.aux_idx.to_u64()]
+    if idx >= cinfo.num_fields {
+        fail KernelError.make("InvalidProj", env.name_to_str(type_name))
+    }
+    let ind_is_prop = tc.struct_is_prop(env, s_ty)?
+    let r = tc.subst_decl_expr(env, ctor_decl, tc.type_of(env, ctor_decl), head)?
+    // Step through num_params binders substituting args[0..num_params]
+    let nparams = ind_info.num_params.to_u64()
+    for p_i in 0..nparams {
+        r = tc.ensure_forall(env, r)?
+        let rn = tc.es.get(env, r)
+        r = tc.es.instantiate_one(env, rn.c, tc.args_pool[base + p_i])
+    }
+    tc.args_pool.truncate(base)
+    // Step through prior fields 0..idx-1
+    for j in 0..idx {
+        r = tc.ensure_forall(env, r)?
+        let rn = tc.es.get(env, r)
+        if ind_is_prop && tc.es.get(env, rn.c).raw_range > 0 {
+            if !tc.is_prop(env, rn.b)? {
+                fail KernelError.make("InvalidProj", "cannot project from Prop depending on non-Prop field")
+            }
+        }
+        let proj_j = tc.es.mk_proj(env, type_name, j, s)
+        r = tc.es.instantiate_one(env, rn.c, proj_j)
+    }
+    r = tc.ensure_forall(env, r)?
+    let field_ty = tc.es.get(env, r).b
+    if ind_is_prop && !tc.is_prop(env, field_ty)? {
+        fail KernelError.make("InvalidProj", "cannot project non-Prop field from Prop structure")
+    }
+    field_ty
+}
+
+fn TypeChecker.infer_type_inner(
+    mut tc: TypeChecker,
+    env: Env,
+    e: u32,
+    infer_only: bool,
+) -> u32 needs { Pages } fails { KernelError } {
+    let n = tc.es.get(env, e)
+    if n.tag == EXPR_BVAR {
+        fail KernelError.make("LooseBVar", "unexpected loose bound variable in infer_type")
+    }
+    if n.tag == EXPR_SORT {
+        let succ_l = tc.ls.mk_succ(env, n.a)
+        return tc.es.mk_sort(tc.ls, env, succ_l)
+    }
+    if n.tag == EXPR_CONST {
+        let decl = tc.lookup_decl(env, n.a)?
+        return tc.subst_decl_expr(env, decl, tc.type_of(env, decl), e)?
+    }
+    if is_nat_lit_tag(n.tag) || n.tag == EXPR_LIT_STR || n.tag == EXPR_LIT_BYTES {
+        let (ty_name, text) = if n.tag == EXPR_LIT_STR { (env.known.string_ty, "String") }
+            else if n.tag == EXPR_LIT_BYTES { (env.known.byte_array, "ByteArray") }
+            else { (env.known.nat, "Nat") }
+        if ty_name == NONE_U32 {
+            fail KernelError.make("UnknownConst", text)
+        }
+        let _ = tc.lookup_decl(env, ty_name)?
+        let empty_us: [u32; 0] = []
+        return tc.es.mk_const(tc.ls, env, ty_name, empty_us)
+    }
+    if n.tag == EXPR_APP {
+        if infer_only {
+            let base = tc.args_pool.len()
+            let head = tc.es.unwind_app(env, e, mut tc.args_pool)
+            let alen = tc.args_pool.len() - base
+            let ty = tc.infer_type(env, head, true)?
+            let i = 0u64
+            while i < alen {
+                ty = tc.ensure_forall(env, ty)?
+                let start = i
+                let body = ty
+                while i < alen {
+                    let bn = tc.es.get(env, body)
+                    if bn.tag == EXPR_FORALL {
+                        body = bn.c
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                ty = tc.es.instantiate_rev(env, body, tc.args_pool.view_of()[base + start..base + i])
+            }
+            tc.args_pool.truncate(base)
+            return ty
+        } else {
+            let f_ty_raw = tc.infer_type(env, n.a, false)?
+            let f_ty = tc.ensure_forall(env, f_ty_raw)?
+            let fn_node = tc.es.get(env, f_ty)
+            let a_ty = tc.infer_type(env, n.b, false)?
+            if !tc.is_def_eq(env, a_ty, fn_node.b)? {
+                fail KernelError.make("TypeMismatch", "application argument type mismatch")
+            }
+            return tc.es.instantiate_one(env, fn_node.c, n.b)
+        }
+    }
+    if n.tag == EXPR_LAM {
+        let fvid_base = tc.fvar_id_pool.len()
+        let fv_base = tc.fvar_pool.len()
+        let a_base = tc.args_pool.len()
+        let bi_base = tc.bi_pool.len()
+        let cur = e
+        let body_res: Result<u32, KernelError> = try {
+            loop {
+                let cn = tc.es.get(env, cur)
+                if cn.tag != EXPR_LAM {
+                    break
+                }
+                let dom = tc.es.instantiate_rev(env, cn.b, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+                if !infer_only {
+                    let dom_ty = tc.infer_type(env, dom, false)?
+                    let _ = tc.ensure_sort(env, dom_ty)?
+                }
+                let fv_id = tc.push_local(cn.a, dom, NONE_U32)
+                tc.fvar_id_pool.push(fv_id)
+                tc.fvar_pool.push(tc.es.mk_fvar(fv_id))
+                tc.args_pool.push(cn.a)
+                tc.args_pool.push(dom)
+                tc.bi_pool.push(expr_binder_info(cn))
+                cur = cn.c
+            }
+            let body = tc.es.instantiate_rev(env, cur, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            .Ok(tc.infer_type(env, body, infer_only)?)
+        } catch {
+            err => .Err(err),
+        }
+        tc.fvar_pool.truncate(fv_base)
+        let body_ty = match body_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                tc.fvar_id_pool.truncate(fvid_base)
+                tc.args_pool.truncate(a_base)
+                tc.bi_pool.truncate(bi_base)
+                fail err
+            },
+        }
+        let n_bind = tc.fvar_id_pool.len() - fvid_base
+        let res = tc.es.abstract_range(env, body_ty, tc.fvar_id_pool.view_of()[fvid_base..fvid_base + n_bind])
+        let i = n_bind
+        while i > 0 {
+            i -= 1
+            let dom_abs = tc.es.abstract_range(env, tc.args_pool[a_base + i * 2 + 1], tc.fvar_id_pool.view_of()[fvid_base..fvid_base + i])
+            res = tc.es.mk_forall(env, tc.args_pool[a_base + i * 2], tc.bi_pool[bi_base + i], dom_abs, res)
+        }
+        tc.fvar_id_pool.truncate(fvid_base)
+        tc.args_pool.truncate(a_base)
+        tc.bi_pool.truncate(bi_base)
+        return res
+    }
+    if n.tag == EXPR_FORALL {
+        let fv_base = tc.fvar_pool.len()
+        let s_base = tc.args_pool.len()
+        let cur = e
+        let body_res: Result<u32, KernelError> = try {
+            loop {
+                let cn = tc.es.get(env, cur)
+                if cn.tag != EXPR_FORALL {
+                    break
+                }
+                let dom = tc.es.instantiate_rev(env, cn.b, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+                let dom_ty = tc.infer_type(env, dom, infer_only)?
+                let s = tc.ensure_sort(env, dom_ty)?
+                tc.args_pool.push(s)
+                let fv_id = tc.push_local(cn.a, dom, NONE_U32)
+                tc.fvar_pool.push(tc.es.mk_fvar(fv_id))
+                cur = cn.c
+            }
+            let body = tc.es.instantiate_rev(env, cur, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            let body_ty = tc.infer_type(env, body, infer_only)?
+            .Ok(tc.ensure_sort(env, body_ty)?)
+        } catch {
+            err => .Err(err),
+        }
+        tc.fvar_pool.truncate(fv_base)
+        let res_sort = match body_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                tc.args_pool.truncate(s_base)
+                fail err
+            },
+        }
+        let i = tc.args_pool.len()
+        while i > s_base {
+            i -= 1
+            res_sort = tc.ls.mk_imax(env, tc.args_pool[i], res_sort)
+        }
+        tc.args_pool.truncate(s_base)
+        return tc.es.mk_sort(tc.ls, env, res_sort)
+    }
+    if n.tag == EXPR_LET {
+        let fvid_base = tc.fvar_id_pool.len()
+        let fv_base = tc.fvar_pool.len()
+        let a_base = tc.args_pool.len()
+        let cur = e
+        let body_res: Result<u32, KernelError> = try {
+            loop {
+                let cn = tc.es.get(env, cur)
+                if cn.tag != EXPR_LET {
+                    break
+                }
+                let ty = tc.es.instantiate_rev(env, cn.b, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+                let val = tc.es.instantiate_rev(env, cn.c, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+                if !infer_only {
+                    let ty_ty = tc.infer_type(env, ty, false)?
+                    let _ = tc.ensure_sort(env, ty_ty)?
+                    let val_ty = tc.infer_type(env, val, false)?
+                    if !tc.is_def_eq(env, val_ty, ty)? {
+                        fail KernelError.make("TypeMismatch", "let-binding value type mismatch")
+                    }
+                }
+                let fv_id = tc.push_local(cn.a, ty, val)
+                tc.fvar_id_pool.push(fv_id)
+                tc.fvar_pool.push(tc.es.mk_fvar(fv_id))
+                tc.args_pool.push(val)
+                cur = cn.d
+            }
+            let body = tc.es.instantiate_rev(env, cur, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            .Ok(tc.infer_type(env, body, infer_only)?)
+        } catch {
+            err => .Err(err),
+        }
+        tc.fvar_pool.truncate(fv_base)
+        let res = match body_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                tc.fvar_id_pool.truncate(fvid_base)
+                tc.args_pool.truncate(a_base)
+                fail err
+            },
+        }
+        let n_bind = tc.fvar_id_pool.len() - fvid_base
+        let i = n_bind
+        while i > 0 {
+            if !expr_has_fvar(tc.es.get(env, res)) {
+                break
+            }
+            i -= 1
+            let abs = tc.es.abstract_one(env, res, tc.fvar_id_pool[fvid_base + i])
+            res = tc.es.instantiate_one(env, abs, tc.args_pool[a_base + i])
+        }
+        tc.fvar_id_pool.truncate(fvid_base)
+        tc.args_pool.truncate(a_base)
+        return res
+    }
+    if n.tag == EXPR_PROJ {
+        return tc.infer_type_proj(env, n.a, n.b, n.c, infer_only)?
+    }
+    fail KernelError.make("InternalError", "invalid expression tag in infer_type")
+}
+
+pub fn TypeChecker.infer_type(
+    mut tc: TypeChecker,
+    env: Env,
+    e: u32,
+    infer_only: bool,
+) -> u32 needs { Pages } fails { KernelError } {
+    let n0 = tc.es.get(env, e)
+    if n0.tag == EXPR_FVAR {
+        return tc.get_local(n0.a)?.ty
+    }
+    if n0.tag == EXPR_CONST && n0.c == 0 {
+        let decl = tc.lookup_decl(env, n0.a)?
+        if decl.lparams_len != 0 {
+            fail KernelError.make("UniverseMismatch", env.name_to_str(decl.name))
+        }
+        return tc.type_of(env, decl)
+    }
+    if infer_only {
+        if tc.infer_cache_only.lookup(e) is .Some(cached) {
+            return cached
+        }
+    } else {
+        if tc.infer_cache_check.lookup(e) is .Some(cached) {
+            return cached
+        }
+    }
+    if !tc.enter() { fail tc.limit_error("infer_type") }
+    let saved_args = tc.args_pool.len()
+    let saved_fv = tc.fvar_pool.len()
+    let saved_fvid = tc.fvar_id_pool.len()
+    let saved_bi = tc.bi_pool.len()
+    let res: Result<u32, KernelError> = try {
+        .Ok(tc.infer_type_inner(env, e, infer_only)?)
+    } catch {
+        err => .Err(err),
+    }
+    tc.args_pool.truncate(saved_args)
+    tc.fvar_pool.truncate(saved_fv)
+    tc.fvar_id_pool.truncate(saved_fvid)
+    tc.bi_pool.truncate(saved_bi)
+    tc.check_depth -= 1
+    match res {
+        .Ok(v) => {
+            tc.infer_cache_only.insert(e, v)
+            if !infer_only {
+                tc.infer_cache_check.insert(e, v)
+            }
+            v
+        },
+        .Err(err) => fail err,
+    }
+}
+
+fn TypeChecker.is_def_eq_args_pool(mut tc: TypeChecker, env: Env, base_a: u64, base_b: u64, len: u64) -> bool needs { Pages } fails { KernelError } {
+    for i in 0..len {
+        let a = tc.args_pool[base_a + i]
+        let b = tc.args_pool[base_b + i]
+        if a != b && !tc.is_def_eq(env, a, b)? {
+            return false
+        }
+    }
+    true
+}
+
+fn TypeChecker.is_def_eq_binding(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+    tag: u8,
+) -> bool needs { Pages } fails { KernelError } {
+    let fv_base = tc.fvar_pool.len()
+    let t_cur = t
+    let s_cur = s
+    let res: Result<bool, KernelError> = try {
+        let eq = true
+        loop {
+            let tn = tc.es.get(env, t_cur)
+            let sn = tc.es.get(env, s_cur)
+            if tn.tag != tag || sn.tag != tag {
+                break
+            }
+            let t_dom = tc.es.instantiate_rev(env, tn.b, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            let s_dom = tc.es.instantiate_rev(env, sn.b, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            if t_dom != s_dom && !tc.is_def_eq(env, t_dom, s_dom)? {
+                eq = false
+                break
+            }
+            let fv_id = tc.push_local(tn.a, t_dom, NONE_U32)
+            tc.fvar_pool.push(tc.es.mk_fvar(fv_id))
+            t_cur = tn.c
+            s_cur = sn.c
+        }
+        if !eq {
+            .Ok(false)
+        } else {
+            let t_body = tc.es.instantiate_rev(env, t_cur, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            let s_body = tc.es.instantiate_rev(env, s_cur, tc.fvar_pool.view_of()[fv_base..tc.fvar_pool.len()])
+            .Ok(tc.is_def_eq(env, t_body, s_body)?)
+        }
+    } catch {
+        err => .Err(err),
+    }
+    tc.fvar_pool.truncate(fv_base)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+fn can_be_proof_tag(tag: u8) -> bool {
+    tag != EXPR_SORT
+        && tag != EXPR_FORALL
+        && tag != EXPR_LIT_NAT_SMALL
+        && tag != EXPR_LIT_NAT_BIG
+        && tag != EXPR_LIT_STR && tag != EXPR_LIT_BYTES
+}
+
+fn TypeChecker.is_def_eq_proof_irrel(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+) -> u8 needs { Pages } fails { KernelError } {
+    let tn = tc.es.get(env, t)
+    let sn = tc.es.get(env, s)
+    if !can_be_proof_tag(tn.tag) || !can_be_proof_tag(sn.tag) {
+        return 0
+    }
+    let t_ty = tc.infer_type(env, t, true)?
+    if !tc.is_prop(env, t_ty)? {
+        return 0
+    }
+    let s_ty = tc.infer_type(env, s, true)?
+    if tc.is_def_eq(env, t_ty, s_ty)? {
+        1
+    } else {
+        2
+    }
+}
+
+// Returns 0u8 = unknown, 1u8 = true, 2u8 = false.
+fn TypeChecker.quick_is_def_eq(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+) -> u8 needs { Pages } fails { KernelError } {
+    if t == s {
+        return 1
+    }
+    let tn = tc.es.get(env, t)
+    let sn = tc.es.get(env, s)
+    if tn.tag == sn.tag && tn.raw_range == sn.raw_range && tc.es.hash_of(env, t) == tc.es.hash_of(env, s) {
+        if tc.es.expr_alpha_eq_fast(tc.ls, env, t, s) {
+            return 1
+        }
+    }
+    if tn.tag == EXPR_SORT && sn.tag == EXPR_SORT {
+        return if tc.ls.is_equiv(env, tn.a, sn.a) { 1 } else { 2 }
+    }
+    if is_nat_lit_tag(tn.tag) && is_nat_lit_tag(sn.tag) {
+        return if NatVal.eq(tc.lit_nat(env, t), tc.lit_nat(env, s)) { 1 } else { 2 }
+    }
+    if (tn.tag == EXPR_LIT_STR || tn.tag == EXPR_LIT_BYTES) && tn.tag == sn.tag {
+        return if lit_str_eq(tc.es, env, t, s) { 1 } else { 2 }
+    }
+    if tn.tag == EXPR_FORALL && sn.tag == EXPR_FORALL {
+        return if tc.is_def_eq_binding(env, t, s, EXPR_FORALL)? { 1 } else { 2 }
+    }
+    if tn.tag == EXPR_LAM && sn.tag == EXPR_LAM {
+        return if tc.is_def_eq_binding(env, t, s, EXPR_LAM)? { 1 } else { 2 }
+    }
+    0
+}
+
+fn TypeChecker.get_unfold_info(tc: TypeChecker, env: Env, head: u32) -> UnfoldInfo fails { KernelError } {
+    let hn = tc.es.get(env, head)
+    if hn.tag == EXPR_FVAR {
+        let loc = tc.get_local(hn.a)?
+        if loc.val != NONE_U32 {
+            return UnfoldInfo {
+                can_unfold: true,
+                is_fvar: true,
+                fvar_id: hn.a,
+                hint_kind: HINT_ABBREV,
+                hint_height: 0,
+            }
+        }
+    } else if hn.tag == EXPR_CONST {
+        let decl = tc.lookup_decl(env, hn.a)?
+        if decl.kind == DECL_DEF {
+            return UnfoldInfo {
+                can_unfold: true,
+                is_fvar: false,
+                fvar_id: NONE_U32,
+                hint_kind: decl.hint_kind,
+                hint_height: decl.hint_height,
+            }
+        }
+    }
+    UnfoldInfo {
+        can_unfold: false,
+        is_fvar: false,
+        fvar_id: NONE_U32,
+        hint_kind: 0,
+        hint_height: 0,
+    }
+}
+
+fn TypeChecker.is_def_eq_nat_lit(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+) -> Option<bool> needs { Pages } fails { KernelError } {
+    let t_is_lit = is_nat_lit_tag(tc.es.get(env, t).tag)
+    if !t_is_lit && !is_nat_lit_tag(tc.es.get(env, s).tag) {
+        return .None
+    }
+    let lit_e = if t_is_lit { t } else { s }
+    let other_e = if t_is_lit { s } else { t }
+    if try_expr_to_nat(tc.es, env, other_e) is .Some(v) {
+        return .Some(NatVal.eq(tc.lit_nat(env, lit_e), v))
+    }
+    let other_n = tc.es.get(env, other_e)
+    if other_n.tag == EXPR_APP {
+        let fn_n = tc.es.get(env, other_n.a)
+        if fn_n.tag == EXPR_CONST && env.known.nat_succ != NONE_U32 && fn_n.a == env.known.nat_succ && fn_n.c == 0 {
+            match nat_lit_to_ctor(mut tc.es, tc.ls, env, lit_e) {
+                .Some(ctor_e) => {
+                    let cn = tc.es.get(env, ctor_e)
+                    if cn.tag == EXPR_APP {
+                        return .Some(tc.is_def_eq(env, cn.b, other_n.b)?)
+                    }
+                    return .Some(false)
+                },
+                .None => { return .Some(false) },
+            }
+        }
+    }
+    .Some(false)
+}
+
+fn TypeChecker.try_eta_expansion(
+    mut tc: TypeChecker,
+    env: Env,
+    lam_e: u32,
+    other_e: u32,
+) -> Option<bool> needs { Pages } fails { KernelError } {
+    let other_ty_raw = tc.infer_type(env, other_e, true)?
+    let other_ty = tc.whnf(env, other_ty_raw)?
+    let otn = tc.es.get(env, other_ty)
+    if otn.tag != EXPR_FORALL {
+        return .None
+    }
+    let lifted = tc.es.lift_loose_bvars(env, other_e, 0, 1)
+    let b0 = tc.es.mk_bvar(0)
+    let app = tc.es.mk_app(env, lifted, b0)
+    let eta = tc.es.mk_lam(env, otn.a, expr_binder_info(otn), otn.b, app)
+    .Some(tc.is_def_eq(env, lam_e, eta)?)
+}
+
+fn TypeChecker.try_eta_struct(
+    mut tc: TypeChecker,
+    env: Env,
+    ctor_app: u32,
+    other_e: u32,
+) -> Option<bool> needs { Pages } fails { KernelError } {
+    let (th, tlen) = tc.es.peek_app_head(env, ctor_app)
+    let thn = tc.es.get(env, th)
+    if thn.tag != EXPR_CONST {
+        return .None
+    }
+    let (cinfo, _, has_eta) = match tc.find_ctor(env, thn.a) {
+        .Some(found) => found,
+        .None => { return .None },
+    }
+    if !has_eta || tlen != (cinfo.num_params + cinfo.num_fields).to_u64() {
+        return .None
+    }
+    let other_tag = tc.es.get(env, other_e).tag
+    if other_tag == EXPR_SORT || other_tag == EXPR_FORALL || other_tag == EXPR_LAM || is_nat_lit_tag(other_tag) {
+        return .Some(false)
+    }
+    let (sh, slen) = tc.es.peek_app_head(env, other_e)
+    let shn = tc.es.get(env, sh)
+    if shn.tag == EXPR_CONST && shn.a == thn.a && slen == tlen {
+        return .None
+    }
+    let t_ty = tc.infer_type(env, ctor_app, true)?
+    let s_ty = tc.infer_type(env, other_e, true)?
+    if !tc.is_def_eq(env, t_ty, s_ty)? {
+        return .Some(false)
+    }
+    let tbase = tc.args_pool.len()
+    let _th2 = tc.es.unwind_app(env, ctor_app, mut tc.args_pool)
+    for j in 0..cinfo.num_fields {
+        let proj_e = tc.es.mk_proj(env, cinfo.induct, j, other_e)
+        let field_e = tc.args_pool[tbase + (cinfo.num_params + j).to_u64()]
+        if !tc.is_def_eq(env, field_e, proj_e)? {
+            tc.args_pool.truncate(tbase)
+            return .Some(false)
+        }
+    }
+    tc.args_pool.truncate(tbase)
+    .Some(true)
+}
+
+// In format 3.2 a function into a unit-like type is itself unit-like.
+// An eta structure has at most one inhabitant if each specialized field
+// is a proof or recursively unit-like. Use fresh locals for dependent fields.
+// The answer is kept: a type may have the same field types many times over, level by level.
+fn TypeChecker.unit_like(mut tc: TypeChecker, env: Env, ty: u32, depth: u32) -> bool needs { Pages } fails { KernelError } {
+    if tc.unit_cache.lookup(ty) is .Some(known) { return known == 1 }
+    let r = tc.find_unit_like(env, ty, depth)?
+    tc.unit_cache.insert(ty, if r { 1 } else { 0 })
+    r
+}
+
+fn TypeChecker.find_unit_like(mut tc: TypeChecker, env: Env, ty: u32, depth: u32) -> bool needs { Pages } fails { KernelError } {
+    if depth > 256 { fail KernelError.make("ResourceLimit", "unit-like type nesting limit") }
+    let modern = env.format_version == "3.2.0"
+    let cur = tc.whnf(env, ty)?
+    while modern && tc.es.get(env, cur).tag == EXPR_FORALL {
+        let n = tc.es.get(env, cur)
+        let id = tc.push_local(n.a, n.b, NONE_U32)
+        let fv = tc.es.mk_fvar(id)
+        let body = tc.es.instantiate_one(env, n.c, fv)
+        cur = tc.whnf(env, body)?
+    }
+    let (head, argc) = tc.es.peek_app_head(env, cur)
+    let h = tc.es.get(env, head)
+    if h.tag != EXPR_CONST { return false }
+    let ind = tc.lookup_decl(env, h.a)?
+    if ind.kind != DECL_IND { return false }
+    let info = env.ind_infos[ind.aux_idx.to_u64()]
+    if !info.has_eta || argc != info.num_params.to_u64() { return false }
+    let ctor = tc.lookup_decl(env, env.decl_names_pool[info.ctors_off.to_u64()])?
+    let fields = env.ctor_infos[ctor.aux_idx.to_u64()].num_fields
+    if fields == 0 { return true }
+    if !modern { return false }
+    let args: Vec<u32> = []
+    let _head = tc.es.unwind_app(env, cur, mut args)
+    let tel = tc.subst_decl_expr(env, ctor, tc.type_of(env, ctor), head)?
+    for i in 0..argc + fields.to_u64() {
+        let wh = tc.whnf(env, tel)?
+        let pi = tc.es.get(env, wh)
+        if pi.tag != EXPR_FORALL { return false }
+        let arg = if i < argc { args[i] } else {
+            if !tc.is_prop(env, pi.b)? && !tc.unit_like(env, pi.b, depth + 1)? { return false }
+            let id = tc.push_local(pi.a, pi.b, NONE_U32)
+            tc.es.mk_fvar(id)
+        }
+        tel = tc.es.instantiate_one(env, pi.c, arg)
+    }
+    true
+}
+
+fn TypeChecker.is_def_eq_unit_like(mut tc: TypeChecker, env: Env, t: u32, s: u32) -> bool needs { Pages } fails { KernelError } {
+    let ty = tc.infer_type(env, t, true)?
+    if !tc.unit_like(env, ty, 0)? { return false }
+    let other = tc.infer_type(env, s, true)?
+    tc.is_def_eq(env, ty, other)?
+}
+
+// Compare partially applied constructors and recursors extensionally until
+// the missing fields or major premise have been supplied. Each argument
+// is a fresh local, shared by the two applications. Lean does this for constructors
+// from 4.37 on (try_eta_struct_core), and for recursors from 4.38 on.
+fn TypeChecker.partial_eta(mut tc: TypeChecker, env: Env, t: u32, s: u32) -> bool needs { Pages } fails { KernelError } {
+    let (head, argc) = tc.es.peek_app_head(env, t)
+    let h = tc.es.get(env, head)
+    if h.tag != EXPR_CONST { return false }
+    let d = tc.lookup_decl(env, h.a)?
+    let count = 0u64
+    if d.kind == DECL_CTOR {
+        let c = env.ctor_infos[d.aux_idx.to_u64()]
+        let ind = tc.lookup_decl(env, c.induct)?
+        if !env.ind_infos[ind.aux_idx.to_u64()].has_eta { return false }
+        count = c.num_params.to_u64() + c.num_fields.to_u64()
+    } else if d.kind == DECL_REC && env.format_version == "3.2.0" {
+        let r = env.rec_infos[d.aux_idx.to_u64()]
+        if r.rules_len != 1 { return false }
+        let ctor = tc.lookup_decl(env, env.rec_rules[r.rules_off.to_u64()].ctor)?
+        let ind = tc.lookup_decl(env, env.ctor_infos[ctor.aux_idx.to_u64()].induct)?
+        if !r.k && !env.ind_infos[ind.aux_idx.to_u64()].has_eta { return false }
+        count = r.num_params.to_u64() + r.num_motives.to_u64() + r.num_minors.to_u64() + r.num_indices.to_u64() + 1
+    } else { return false }
+    if argc >= count { return false }
+    let ty = tc.infer_type(env, t, true)?
+    let other = tc.infer_type(env, s, true)?
+    if !tc.is_def_eq(env, ty, other)? { return false }
+    let a = t
+    let b = s
+    for i in argc..count {
+        let wh = tc.whnf(env, ty)?
+        let pi = tc.es.get(env, wh)
+        if pi.tag != EXPR_FORALL { return false }
+        let id = tc.push_local(pi.a, pi.b, NONE_U32)
+        let x = tc.es.mk_fvar(id)
+        a = tc.es.mk_app(env, a, x)
+        b = tc.es.mk_app(env, b, x)
+        ty = tc.es.instantiate_one(env, pi.c, x)
+    }
+    tc.is_def_eq(env, a, b)?
+}
+
+fn TypeChecker.peek_unfold_through_proj(tc: TypeChecker, env: Env, e: u32) -> (u32, bool) {
+    let cur = e
+    let is_proj = false
+    loop {
+        let n = tc.es.get(env, cur)
+        if n.tag == EXPR_PROJ {
+            is_proj = true
+            cur = n.c
+        } else if n.tag == EXPR_APP {
+            let h = cur
+            loop {
+                let hn = tc.es.get(env, h)
+                if hn.tag == EXPR_APP {
+                    h = hn.a
+                } else {
+                    break
+                }
+            }
+            if tc.es.get(env, h).tag == EXPR_PROJ {
+                is_proj = true
+                cur = h
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    (cur, is_proj)
+}
+
+// The result may be a native addition that is not computed.
+fn TypeChecker.unfold_through_proj(mut tc: TypeChecker, env: Env, e: u32, cheap: bool) -> Option<u32> needs { Pages } fails { KernelError } {
+    let n = tc.es.get(env, e)
+    if n.tag == EXPR_PROJ {
+        match tc.unfold_through_proj(env, n.c, cheap)? {
+            .Some(c2) => {
+                let cw = tc.whnf_core(env, c2, cheap)?
+                let p = tc.es.mk_proj(env, n.a, n.b, cw)
+                .Some(tc.whnf_core_until(env, p, cheap, true)?)
+            },
+            .None => .None,
+        }
+    } else if n.tag == EXPR_APP {
+        let base = tc.args_pool.len()
+        let h = tc.es.unwind_app(env, e, mut tc.args_pool)
+        let end = tc.args_pool.len()
+        if tc.es.get(env, h).tag == EXPR_PROJ {
+            let h2_opt = tc.unfold_through_proj(env, h, cheap)?
+            match h2_opt {
+                .Some(h2) => {
+                    let app = tc.es.mk_app_n(env, h2, tc.args_pool.view_of()[base..end])
+                    tc.args_pool.truncate(base)
+                    .Some(tc.whnf_core_until(env, app, cheap, true)?)
+                },
+                .None => {
+                    tc.args_pool.truncate(base)
+                    .None
+                },
+            }
+        } else {
+            tc.args_pool.truncate(base)
+            tc.unfold_definition(env, e)?
+        }
+    } else {
+        tc.unfold_definition(env, e)?
+    }
+}
+
+// Whether `head` is a recursor or a quotient primitive.
+fn is_rec_or_quot(env: Env, head: ExprNode) -> bool {
+    if head.tag != EXPR_CONST { return false }
+    let id = env.find_decl_id(head.a)
+    id != NONE_U32 && (env.decls[id.to_u64()].kind == DECL_REC || env.decls[id.to_u64()].kind == DECL_QUOT)
+}
+
+fn TypeChecker.try_same_rec_fast_eq(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+) -> bool needs { Pages } fails { KernelError } {
+    let tn = tc.es.get(env, t)
+    let sn = tc.es.get(env, s)
+    if tn.tag != EXPR_APP || sn.tag != EXPR_APP {
+        return false
+    }
+    let (th, tlen) = tc.es.peek_app_head(env, t)
+    let (sh, slen) = tc.es.peek_app_head(env, s)
+    if tlen != slen {
+        return false
+    }
+    let thn = tc.es.get(env, th)
+    let shn = tc.es.get(env, sh)
+    if shn.tag != EXPR_CONST || thn.a != shn.a || !is_rec_or_quot(env, thn) || !tc.levels_equiv(env, th, sh) {
+        return false
+    }
+    let tbase = tc.args_pool.len()
+    let _th2 = tc.es.unwind_app(env, t, mut tc.args_pool)
+    let sbase = tc.args_pool.len()
+    let _sh2 = tc.es.unwind_app(env, s, mut tc.args_pool)
+    for ai in 0..tlen {
+        let ta = tc.args_pool[tbase + ai]
+        let sa = tc.args_pool[sbase + ai]
+        if ta != sa && !tc.es.expr_alpha_eq_fast(tc.ls, env, ta, sa) {
+            if tc.is_def_eq_proof_irrel(env, ta, sa)? != 1 {
+                tc.args_pool.truncate(tbase)
+                return false
+            }
+        }
+    }
+    tc.args_pool.truncate(tbase)
+    true
+}
+
+// Each step of a deep comparison is a call of `is_def_eq` from one of the parts below,
+// and `max_depth` of them have to fit on the 8 MiB stack of a worker thread. So each
+// part is a function of its own: a call then holds the locals of that part only. They
+// return what `quick_is_def_eq` does: 1 if equal, 2 if not, 0 if they cannot tell.
+fn TypeChecker.is_def_eq_core(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+) -> bool needs { Pages } fails { KernelError } {
+    let r = tc.def_eq_unreduced(env, t, s)?
+    if r != 0 { return r == 1 }
+    let t_n = t
+    let s_n = s
+    r = tc.def_eq_whnf_core(env, mut t_n, mut s_n)?
+    if r != 0 { return r == 1 }
+    r = tc.def_eq_lazy_delta(env, mut t_n, mut s_n, true)?
+    if r != 0 { return r == 1 }
+    // Fast structural check before escalating from cheap to full whnf_core
+    if tc.def_eq_cheap(env, t_n, s_n)? { return true }
+    let t_full = tc.whnf_core(env, t_n, false)?
+    let s_full = tc.whnf_core(env, s_n, false)?
+    if t_full != t_n || s_full != s_n {
+        t_n = t_full
+        s_n = s_full
+        if t_n == s_n {
+            return true
+        }
+        r = tc.quick_is_def_eq(env, t_n, s_n)?
+        if r == 0 { r = tc.def_eq_lazy_delta(env, mut t_n, mut s_n, false)? }
+        if r != 0 { return r == 1 }
+    }
+    // Both t_n and s_n are now in full WHNF.
+    r = tc.def_eq_literals(env, t_n, s_n)?
+    if r != 0 { return r == 1 }
+    if tc.def_eq_parts(env, t_n, s_n)? { return true }
+    r = tc.def_eq_eta(env, t_n, s_n)?
+    r == 1
+}
+
+@inline(never)
+fn TypeChecker.def_eq_unreduced(mut tc: TypeChecker, env: Env, t: u32, s: u32) -> u8 needs { Pages } fails { KernelError } {
+    let q0_fast = tc.quick_is_def_eq(env, t, s)?
+    if q0_fast == 1 {
+        return 1
+    }
+    if q0_fast == 2 {
+        let t_tag = tc.es.get(env, t).tag
+        let s_tag = tc.es.get(env, s).tag
+        if t_tag != EXPR_LAM || s_tag != EXPR_LAM {
+            return 2
+        }
+    }
+
+    // Fast structural equality for Rec/Quot BEFORE proof irrelevance!
+    if tc.try_same_rec_fast_eq(env, t, s)? {
+        return 1
+    }
+
+    let pi0 = tc.is_def_eq_proof_irrel(env, t, s)?
+    if pi0 != 0 {
+        return pi0
+    }
+    if q0_fast == 2 {
+        return 2
+    }
+    0
+}
+
+@inline(never)
+fn TypeChecker.def_eq_whnf_core(mut tc: TypeChecker, env: Env, mut t_n: u32, mut s_n: u32) -> u8 needs { Pages } fails { KernelError } {
+    let t = t_n
+    let s = s_n
+    let q0 = tc.def_eq_sums(env, t, s)?
+    if q0 != 0 { return q0 }
+    t_n = tc.whnf_core(env, t, true)?
+    s_n = tc.whnf_core(env, s, true)?
+    if t_n == s_n {
+        return 1
+    }
+    if t_n != t || s_n != s {
+        let q1 = tc.quick_is_def_eq(env, t_n, s_n)?
+        if q1 != 0 {
+            return q1
+        }
+    }
+
+    // Fast path for structure eta BEFORE lazy delta reduction so comparing
+    // `x` with `Prod.mk x.1 x.2` does not unfold an expensive `x` (e.g. fuel-based defs).
+    let tn_e0 = tc.es.get(env, t_n)
+    let sn_e0 = tc.es.get(env, s_n)
+    if tn_e0.tag == EXPR_APP {
+        if tc.try_eta_struct(env, t_n, s_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+    }
+    if sn_e0.tag == EXPR_APP {
+        if tc.try_eta_struct(env, s_n, t_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+    }
+    0
+}
+
+@inline(never)
+fn TypeChecker.def_eq_lazy_delta(mut tc: TypeChecker, env: Env, mut t_n: u32, mut s_n: u32, cheap: bool) -> u8 needs { Pages } fails { KernelError } {
+    // Lazy delta reduction loop (peeling EXPR_PROJ so higher-height defs
+    // inside projections unfold before lower-height defs like huge fuel).
+    let pool_base = tc.args_pool.len()
+    // Whether a side is a native addition that was not computed yet (T_SUM, S_SUM), and how
+    // often one waited for the other side to become one as well (in units of WAITED).
+    let sums = 0u32
+    loop {
+        tc.args_pool.truncate(pool_base)
+        if (sums & (T_SUM | S_SUM)) != 0 {
+            let r = tc.settle_sums(env, mut t_n, mut s_n, mut sums, cheap)?
+            if r == 3 { continue }
+            if r != 0 { return r }
+        }
+        if tc.pow_exceeds(env, t_n, s_n)? || tc.pow_exceeds(env, s_n, t_n)? { return 2 }
+        let (t_base, t_is_proj) = tc.peek_unfold_through_proj(env, t_n)
+        let (s_base, s_is_proj) = tc.peek_unfold_through_proj(env, s_n)
+        let th = tc.es.unwind_app(env, t_base, mut tc.args_pool)
+        let tlen = tc.args_pool.len() - pool_base
+        let sbase = tc.args_pool.len()
+        let sh = tc.es.unwind_app(env, s_base, mut tc.args_pool)
+        let slen = tc.args_pool.len() - sbase
+        let ti = tc.get_unfold_info(env, th)?
+        let si = tc.get_unfold_info(env, sh)?
+        if !ti.can_unfold && !si.can_unfold {
+            tc.args_pool.truncate(pool_base)
+            return 0
+        }
+        let thn = tc.es.get(env, th)
+        let shn = tc.es.get(env, sh)
+        // Same-head optimization for equal unfoldable heads (when neither is wrapped in PROJ)
+        if !t_is_proj && !s_is_proj && ti.can_unfold && si.can_unfold && tlen == slen {
+            let same = if ti.is_fvar {
+                si.is_fvar && ti.fvar_id == si.fvar_id
+            } else {
+                !si.is_fvar && thn.a == shn.a && tc.levels_equiv(env, th, sh)
+            }
+            if same && tc.is_def_eq_args_pool(env, pool_base, sbase, tlen)? {
+                tc.args_pool.truncate(pool_base)
+                return 1
+            }
+        }
+        tc.args_pool.truncate(pool_base)
+        // Same PROJ + same inner head optimization
+        if t_is_proj && s_is_proj {
+            let tn_p = tc.es.get(env, t_n)
+            let sn_p = tc.es.get(env, s_n)
+            if tn_p.tag == EXPR_PROJ && sn_p.tag == EXPR_PROJ
+                && tn_p.a == sn_p.a && tn_p.b == sn_p.b && tc.is_def_eq(env, tn_p.c, sn_p.c)?
+            {
+                return 1
+            }
+        }
+        // Choose which side(s) to unfold: 1 = t, 2 = s, 3 = both
+        let action = 0u8
+        if ti.can_unfold && !si.can_unfold {
+            action = 1
+        } else if !ti.can_unfold && si.can_unfold {
+            action = 2
+        } else if ti.is_fvar && !si.is_fvar {
+            action = 1
+        } else if !ti.is_fvar && si.is_fvar {
+            action = 2
+        } else if ti.is_fvar && si.is_fvar {
+            if ti.fvar_id > si.fvar_id {
+                action = 1
+            } else if si.fvar_id > ti.fvar_id {
+                action = 2
+            } else {
+                action = 3
+            }
+        } else if thn.a == shn.a && tlen == slen {
+            action = 3
+        } else {
+            let tr = hint_rank(ti.hint_kind)
+            let sr = hint_rank(si.hint_kind)
+            if tr > sr {
+                action = 1
+            } else if sr > tr {
+                action = 2
+            } else if ti.hint_kind == HINT_REGULAR {
+                if ti.hint_height > si.hint_height {
+                    action = 1
+                } else if si.hint_height > ti.hint_height {
+                    action = 2
+                } else {
+                    action = 3
+                }
+            } else {
+                action = 3
+            }
+        }
+        // Unfolding a power too large to compute would count down from its
+        // exponent, so let the other side show what it is first.
+        if action == 1 || action == 3 {
+            if si.can_unfold && !is_kernel_nat_binary_op(env, shn.a) && tc.is_huge_pow(env, t_n)? { action = 2 }
+        } else if ti.can_unfold && !is_kernel_nat_binary_op(env, thn.a) && tc.is_huge_pow(env, s_n)? {
+            action = 1
+        }
+        let progressed = false
+        if action == 1 || action == 3 {
+            progressed = tc.unfold_side(env, mut t_n, t_is_proj, cheap, T_SUM, mut sums)?
+        }
+        if action == 2 || action == 3 {
+            progressed = tc.unfold_side(env, mut s_n, s_is_proj, cheap, S_SUM, mut sums)? || progressed
+        }
+        if !progressed {
+            return 0
+        }
+        if t_n == s_n {
+            return 1
+        }
+        let q = tc.quick_is_def_eq(env, t_n, s_n)?
+        if q != 0 {
+            return q
+        }
+    }
+}
+
+const T_SUM: u32 = 1
+const S_SUM: u32 = 2
+const WAITED: u32 = 4
+
+// A step of `def_eq_lazy_delta` when a side is a sum that is not computed: 1 if the sides are
+// equal, 2 if not, 3 if one of them changed, and 0 if both are computed now and did not.
+// It is apart from the loop to keep the frame of that small, which deep terms nest.
+@inline(never)
+fn TypeChecker.settle_sums(mut tc: TypeChecker, env: Env, mut t_n: u32, mut s_n: u32, mut sums: u32, cheap: bool) -> u8 needs { Pages } fails { KernelError } {
+    let r = tc.def_eq_sums(env, t_n, s_n)?
+    if r != 0 { return r }
+    let moved = false
+    let waiting = sums & (T_SUM | S_SUM)
+    if waiting != (T_SUM | S_SUM) && sums < 64 * WAITED {
+        let (base, is_proj) = tc.peek_unfold_through_proj(env, if waiting == T_SUM { s_n } else { t_n })
+        if tc.may_become_sum(env, base)? {
+            sums += WAITED
+            moved = if waiting == T_SUM { tc.unfold_side(env, mut s_n, is_proj, cheap, S_SUM, mut sums)? } else { tc.unfold_side(env, mut t_n, is_proj, cheap, T_SUM, mut sums)? }
+        }
+    }
+    if !moved {
+        let t_w = tc.whnf_core(env, t_n, cheap)?
+        let s_w = tc.whnf_core(env, s_n, cheap)?
+        moved = t_w != t_n || s_w != s_n
+        t_n = t_w
+        s_n = s_w
+        sums &= ~(T_SUM | S_SUM)
+    }
+    if !moved { return 0 }
+    if t_n == s_n { return 1 }
+    let q = tc.quick_is_def_eq(env, t_n, s_n)?
+    if q != 0 { return q }
+    3
+}
+
+// Whether `e` has a definition at its head other than the arithmetic of `Nat`.
+fn TypeChecker.may_become_sum(tc: TypeChecker, env: Env, e: u32) -> bool fails { KernelError } {
+    let (head, _) = tc.es.peek_app_head(env, e)
+    let n = tc.es.get(env, head)
+    n.tag == EXPR_CONST && !is_kernel_nat_binary_op(env, n.a) && tc.get_unfold_info(env, head)?.can_unfold
+}
+
+// Unfolds one side of a comparison, false if it cannot be. The bit `side` of `sums` tells
+// whether that ends in a native addition, which is then not computed.
+@inline(never)
+fn TypeChecker.unfold_side(mut tc: TypeChecker, env: Env, mut e: u32, is_proj: bool, cheap: bool, side: u32, mut sums: u32) -> bool needs { Pages } fails { KernelError } {
+    let next_opt = if is_proj {
+        tc.unfold_through_proj(env, e, cheap)?
+    } else {
+        tc.unfold_definition(env, e)?
+    }
+    match next_opt {
+        .Some(next) => {
+            e = tc.whnf_core_until(env, next, cheap, true)?
+            sums = if tc.native_nat_args(env, e, env.known.nat_add) is .Some(_) { sums | side } else { sums & ~side }
+            true
+        },
+        .None => false,
+    }
+}
+
+@inline(never)
+fn TypeChecker.def_eq_cheap(mut tc: TypeChecker, env: Env, t_n: u32, s_n: u32) -> bool needs { Pages } fails { KernelError } {
+    let pool_base = tc.args_pool.len()
+    let tn_c = tc.es.get(env, t_n)
+    let sn_c = tc.es.get(env, s_n)
+    if tn_c.tag == EXPR_PROJ && sn_c.tag == EXPR_PROJ {
+        if tn_c.a == sn_c.a && tn_c.b == sn_c.b && tc.is_def_eq(env, tn_c.c, sn_c.c)? {
+            return true
+        }
+    } else if tn_c.tag == EXPR_APP && sn_c.tag == EXPR_APP {
+        let th_c = tc.es.unwind_app(env, t_n, mut tc.args_pool)
+        let th_cn = tc.es.get(env, th_c)
+        if is_rec_or_quot(env, th_cn) {
+            tc.args_pool.truncate(pool_base)
+            return tc.try_same_rec_fast_eq(env, t_n, s_n)?
+        }
+        let tlen = tc.args_pool.len() - pool_base
+        let sbase = tc.args_pool.len()
+        let sh_c = tc.es.unwind_app(env, s_n, mut tc.args_pool)
+        let slen = tc.args_pool.len() - sbase
+        let sh_cn = tc.es.get(env, sh_c)
+        let same_const = th_cn.tag == EXPR_CONST && sh_cn.tag == EXPR_CONST && th_cn.a == sh_cn.a && tc.levels_equiv(env, th_c, sh_c)
+        if tlen == slen
+            && (same_const || tc.is_def_eq(env, th_c, sh_c)?)
+            && tc.is_def_eq_args_pool(env, pool_base, sbase, tlen)?
+        {
+            tc.args_pool.truncate(pool_base)
+            return true
+        }
+        tc.args_pool.truncate(pool_base)
+    }
+    false
+}
+
+@inline(never)
+fn TypeChecker.def_eq_literals(mut tc: TypeChecker, env: Env, t_n: u32, s_n: u32) -> u8 needs { Pages } fails { KernelError } {
+    // Nat literal vs constructor
+    if tc.is_def_eq_nat_lit(env, t_n, s_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+
+    // String literal vs constructor
+    let tn = tc.es.get(env, t_n)
+    let sn = tc.es.get(env, s_n)
+    if env.format_version != "3.2.0" && tn.tag == EXPR_LIT_STR && sn.tag != EXPR_LIT_STR {
+        match string_lit_to_ctor(mut tc.es, tc.ls, env, t_n) {
+            .Some(tc_e) => {
+                let tw = tc.whnf(env, tc_e)?
+                return if tc.is_def_eq(env, tw, s_n)? { 1 } else { 2 }
+            },
+            .None => { return 2 },
+        }
+    }
+    if env.format_version != "3.2.0" && sn.tag == EXPR_LIT_STR && tn.tag != EXPR_LIT_STR {
+        match string_lit_to_ctor(mut tc.es, tc.ls, env, s_n) {
+            .Some(sc_e) => {
+                let sw = tc.whnf(env, sc_e)?
+                return if tc.is_def_eq(env, t_n, sw)? { 1 } else { 2 }
+            },
+            .None => { return 2 },
+        }
+    }
+    0
+}
+
+@inline(never)
+fn TypeChecker.def_eq_parts(mut tc: TypeChecker, env: Env, t_n: u32, s_n: u32) -> bool needs { Pages } fails { KernelError } {
+    let tn = tc.es.get(env, t_n)
+    let sn = tc.es.get(env, s_n)
+    let pool_base = tc.args_pool.len()
+    if tn.tag == EXPR_CONST && sn.tag == EXPR_CONST {
+        if tn.a == sn.a && tc.levels_equiv(env, t_n, s_n) {
+            return true
+        }
+    } else if tn.tag == EXPR_PROJ && sn.tag == EXPR_PROJ {
+        if tn.a == sn.a && tn.b == sn.b && tc.is_def_eq(env, tn.c, sn.c)? {
+            return true
+        }
+    } else if tn.tag == EXPR_APP && sn.tag == EXPR_APP {
+        tc.args_pool.truncate(pool_base)
+        let th = tc.es.unwind_app(env, t_n, mut tc.args_pool)
+        let tlen = tc.args_pool.len() - pool_base
+        let sbase = tc.args_pool.len()
+        let sh = tc.es.unwind_app(env, s_n, mut tc.args_pool)
+        let slen = tc.args_pool.len() - sbase
+        if tlen == slen
+            && tc.is_def_eq(env, th, sh)?
+            && tc.is_def_eq_args_pool(env, pool_base, sbase, tlen)?
+        {
+            tc.args_pool.truncate(pool_base)
+            return true
+        }
+        tc.args_pool.truncate(pool_base)
+    }
+    false
+}
+
+@inline(never)
+fn TypeChecker.def_eq_eta(mut tc: TypeChecker, env: Env, t_n: u32, s_n: u32) -> u8 needs { Pages } fails { KernelError } {
+    let tn = tc.es.get(env, t_n)
+    let sn = tc.es.get(env, s_n)
+    // Function eta expansion
+    if tn.tag == EXPR_LAM && sn.tag != EXPR_LAM {
+        if tc.try_eta_expansion(env, t_n, s_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+    } else if sn.tag == EXPR_LAM && tn.tag != EXPR_LAM {
+        if tc.try_eta_expansion(env, s_n, t_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+    }
+
+    // Structure eta
+    if tc.try_eta_struct(env, t_n, s_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+    if tc.try_eta_struct(env, s_n, t_n)? is .Some(eq) { return if eq { 1 } else { 2 } }
+
+    if (env.format_version == "3.2.0" || env.lean_minor >= 37) && (tc.partial_eta(env, t_n, s_n)? || tc.partial_eta(env, s_n, t_n)?) {
+        return 1
+    }
+    // Unit-like fallback (e.g. two distinct inhabitants of PUnit/Unit)
+    if can_be_proof_tag(tn.tag) && can_be_proof_tag(sn.tag) && tc.is_def_eq_unit_like(env, t_n, s_n)? {
+        return 1
+    }
+
+    2
+}
+
+pub fn TypeChecker.is_def_eq(
+    mut tc: TypeChecker,
+    env: Env,
+    t: u32,
+    s: u32,
+) -> bool needs { Pages } fails { KernelError } {
+    if t == s {
+        return true
+    }
+    let tn0 = tc.es.get(env, t)
+    let sn0 = tc.es.get(env, s)
+    if tn0.tag == EXPR_FVAR && sn0.tag == EXPR_FVAR {
+        if tn0.a == sn0.a {
+            return true
+        }
+    } else if tn0.tag == EXPR_SORT && sn0.tag == EXPR_SORT {
+        return tc.ls.is_equiv(env, tn0.a, sn0.a)
+    } else if tn0.tag == EXPR_LIT_NAT_SMALL && sn0.tag == EXPR_LIT_NAT_SMALL {
+        return tn0.a == sn0.a && tn0.b == sn0.b
+    } else if tn0.tag == EXPR_CONST && sn0.tag == EXPR_CONST && tn0.a == sn0.a && tn0.c == sn0.c && tc.levels_equiv(env, t, s) {
+        return true
+    }
+    let key = def_eq_pair_key(t, s)
+    if tc.def_eq_cache.contains(key) {
+        return true
+    }
+    if tc.failure_cache.contains(key) {
+        return false
+    }
+    if !tc.enter() { fail tc.limit_error("is_def_eq") }
+    let saved_args = tc.args_pool.len()
+    let saved_fv = tc.fvar_pool.len()
+    let res: Result<bool, KernelError> = try {
+        .Ok(tc.is_def_eq_core(env, t, s)?)
+    } catch {
+        err => .Err(err),
+    }
+    tc.args_pool.truncate(saved_args)
+    tc.fvar_pool.truncate(saved_fv)
+    tc.check_depth -= 1
+    match res {
+        .Ok(eq) => {
+            if eq {
+                tc.def_eq_cache.insert(key)
+            } else {
+                tc.failure_cache.insert(key)
+            }
+            eq
+        },
+        .Err(err) => fail err,
+    }
+}

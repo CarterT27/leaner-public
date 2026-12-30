@@ -1,0 +1,9 @@
+.blood/
+.tools/
+build/
+/leaner
+*.ndjson
+*.profraw
+*.profdata
+*.olean
+__pycache__/

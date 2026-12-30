@@ -1,0 +1,159 @@
+namespace leaner
+
+fn module_name_from_lean_path(path: str) -> str fails { KernelError } {
+    if !path.ends_with(".lean") {
+        fail KernelError.make("CliError", "expected a .lean file path: $path")
+    }
+    let last_slash = 0u64
+    let has_slash = false
+    let n = path.len()
+    for i in 0..n {
+        if path.byte(i) == '/' {
+            last_slash = i + 1
+            has_slash = true
+        }
+    }
+    let start = if has_slash { last_slash } else { 0 }
+    let end = n - 5
+    if end <= start {
+        fail KernelError.make("CliError", "invalid .lean file name: $path")
+    }
+    let name = path[start..end].clone()
+    // The exporter would load this module in place of the one from Lean that it needs.
+    for taken in ["Init", "Lean", "Std", "LeanExport"] {
+        if name == taken { fail KernelError.make("LeanError", "$name is the name of a module of Lean, so $path has to be renamed") }
+    }
+    name
+}
+
+// Use Lean's exporter library with explicit roots. Bare leanexport also
+// enumerates every import, including unrelated axioms such as sorryAx.
+const MODULE_EXPORTER: str = """
+import LeanExport.Basic
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let mod :: targets := args | throw <| IO.userError "expected module name"
+  initSearchPath (← findSysroot)
+  let moduleName := Name.mkSimple mod
+  let env ← importModules #[{module := moduleName}] {}
+  let some idx := env.getModuleIdx? moduleName | throw <| IO.userError "module missing"
+  let roots ← if targets.isEmpty then
+    -- Include private proofs. Skip compiler-generated unsafe implementations.
+    pure (env.header.moduleData[idx.toNat]!.constNames.toList.filter fun n =>
+      !n.isInternal || isPrivateName n || (env.find? n).any fun ci => ci.isTheorem)
+  else
+    targets.mapM fun t => do
+      let some n := Syntax.decodeNameLit ("`" ++ t) | throw <| IO.userError "MissingTarget"
+      return n
+  if roots.isEmpty then throw <| IO.userError "MissingTarget"
+  for n in roots do
+    let some ci := env.find? n | throw <| IO.userError "MissingTarget"
+    if ci.isUnsafe then throw <| IO.userError "MissingTarget"
+  LeanExport.dumpEnv env (some roots) []
+"""
+
+pub fn make_export_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { KernelError } {
+    let base = std.sys.temp_dir()
+    let ts = std.perf.now_ns()
+    let path = "$base/leaner-$ts"
+    try {
+        std.sys.Fs.create_dir_mode(path, 448)?
+    } catch {
+        _ => { fail KernelError.make("IoError", "cannot create private temporary directory $path") }
+    }
+    path
+}
+
+pub fn cleanup_export_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        _ => { std.sys.Stdio.eprintln("warning: could not remove temporary directory $path") }
+    }
+}
+
+pub fn compile_and_export_lean(
+    lean_file: str,
+    decls: Vec<str>,
+    tmpdir: str,
+    out_ndjson: str,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { KernelError } {
+    let mod_name = module_name_from_lean_path(lean_file)?
+    // It goes into LEAN_PATH, where nothing can say that this does not end an entry.
+    if tmpdir.contains(":") { fail KernelError.make("LeanError", "the temporary directory $tmpdir has a ':' in its path, see TMPDIR") }
+
+    // 1. Discover Lean libdir
+    let libdir_cmd = std.sys.command("lean")
+    std.sys.arg(mut libdir_cmd, "--print-libdir")
+    let libdir_out = try {
+        std.sys.Process.run(libdir_cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail KernelError.make("LeanError", "failed to spawn 'lean --print-libdir'")
+        }
+        std.sys.Nonzero { .. } => {
+            fail KernelError.make("LeanError", "'lean --print-libdir' exited with non-zero status")
+        }
+    }
+    let lean_libdir = libdir_out.stdout.trim()
+
+    let helper = "$tmpdir/ExportModule.lean"
+    try {
+        std.sys.write_text(helper, MODULE_EXPORTER)?
+    } catch {
+        _ => { fail KernelError.make("IoError", "failed to write module exporter") }
+    }
+    let olean_path = "$tmpdir/$mod_name.olean"
+
+    // 2. Compile .lean -> .olean
+    let t0 = std.perf.now_ns()
+    let lean_cmd = std.sys.command("lean")
+    let root_dir = try { std.path.parent(lean_file)? } catch { std.NotFound { .. } => "." }
+    if root_dir.len() > 0 {
+        std.sys.arg(mut lean_cmd, "--root=$root_dir")
+    }
+    std.sys.arg(mut lean_cmd, "-o")
+    std.sys.arg(mut lean_cmd, olean_path)
+    std.sys.arg(mut lean_cmd, lean_file)
+    let _lean_out = try {
+        std.sys.Process.run(lean_cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail KernelError.make("LeanError", "failed to spawn 'lean' compiler")
+        }
+        std.sys.Nonzero { output, .. } => {
+            let msg = if output.stderr.trim().len() > 0 { output.stderr.trim() } else { output.stdout.trim() }
+            fail KernelError.make("LeanError", "lean compilation failed: $msg")
+        }
+    }
+    let compile_ns = std.perf.now_ns() - t0
+
+    // 3. Export .olean -> NDJSON directly to out_ndjson
+    let t1 = std.perf.now_ns()
+    let exp_cmd = std.sys.command("lean")
+    std.sys.arg(mut exp_cmd, "--run")
+    std.sys.arg(mut exp_cmd, helper)
+    std.sys.arg(mut exp_cmd, mod_name)
+    for d in decls { std.sys.arg(mut exp_cmd, d) }
+    let vars = std.sys.inherited_env()
+    vars.retain(|v| !v.starts_with("LEAN_PATH="))
+    vars.push("LEAN_PATH=$tmpdir:$lean_libdir")
+    exp_cmd.env = .Some(move vars)
+    exp_cmd.stdout = .File { path: out_ndjson.clone() }
+    let _exp_out = try {
+        std.sys.Process.run(exp_cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail KernelError.make("LeanError", "failed to run 'lean --run' into $out_ndjson")
+        }
+        std.sys.Nonzero { output, .. } => {
+            let msg = output.stderr.trim()
+            if msg.contains("MissingTarget") {
+                fail KernelError.make("MissingTarget", "empty module, unsafe or unknown declaration")
+            }
+            fail KernelError.make("LeanError", "Lean export failed: $msg")
+        }
+    }
+    let export_ns = std.perf.now_ns() - t1
+
+    (compile_ns, export_ns)
+}

@@ -1,0 +1,1768 @@
+namespace leaner
+
+// Independent recursor reconstruction and validation.
+//
+// validate_recursors checks all blocks. check.blood checks one at a time with
+// RecDirect.accepts and, if that does not decide, validate_ind_block.
+//
+// Validates every inductive block:
+// - Checks block-level level params, shared parameters, indices, and sort levels.
+// - Checks large vs small elimination (subsingleton elimination for Prop inductives).
+// - Checks the K-like reduction flag (`k`).
+// - Expands nested inductive occurrences within the limits below.
+// - Reconstructs the expected motive, minor, major, and rule specifications
+//   independently from the declared inductives and constructors.
+// - Matches declared recursors bijectively to the reconstructed inductive/aux types
+//   (handling arbitrary ordering of `recs`, e.g. nested inductives).
+// - Validates each recursor's `levelParams`, `all`, `numParams`, `numIndices`,
+//   `numMotives`, `numMinors`, `k`, full `type`, and every computation rule
+//   (`ctor`, `nfields`, and full `rhs`) without trusting any unvalidated rule RHS
+//   in the current block.
+// - A block may omit all of its recursors. Then only `numNested` and what the
+//   expansion needs are checked, and no other declaration may have their names.
+// validate_inductives rejects a `DECL_REC` outside of the blocks.
+
+const MAX_NESTED_DEPTH: u64 = 32 // arguments of a field that ends in a nested container
+const MAX_AUX_TYPES: u64 = 64
+const MAX_EXP_CTORS: u64 = 2048
+
+// Opened binders, outermost first. They have no names, which no comparison looks at.
+struct RecBinders {
+    tys: Vec<u32>,
+    ids: Vec<u32>,
+    fvars: Vec<u32>, // the variables `ids` as terms
+}
+
+fn RecBinders.new() -> RecBinders {
+    RecBinders { tys: [], ids: [], fvars: [] }
+}
+
+fn RecBinders.len(b: RecBinders) -> u64 {
+    b.tys.len()
+}
+
+// Adds a binder and returns its variable.
+fn RecBinders.open(mut b: RecBinders, mut tc: TypeChecker, ty: u32) -> u32 {
+    let id = tc.push_local(0, ty, NONE_U32)
+    let fvar = tc.es.mk_fvar(id)
+    b.tys.push(ty)
+    b.ids.push(id)
+    b.fvars.push(fvar)
+    fvar
+}
+
+// `∀ binders, body`
+fn RecBinders.pis(b: RecBinders, mut tc: TypeChecker, env: Env, body: u32) -> u32 {
+    let cur = body
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        let dom = tc.es.abstract_range(env, b.tys[i], b.ids[0..i])
+        cur = tc.es.mk_forall(env, 0, BI_DEFAULT, dom, tc.es.abstract_one(env, cur, b.ids[i]))
+    }
+    cur
+}
+
+struct RecArg {
+    field: u64,             // the constructor's field
+    target_type: u64,       // index into `all_types`
+    args: RecBinders,       // arguments of a reflexive field
+    rec_indices: Vec<u32>,  // index arguments applied to target_type
+}
+
+struct ExpCtor {
+    owner_type: u64,        // index into `all_types`
+    orig_ctor_name: u32,
+    applied_head: u32,      // Const(orig_ctor_name, ctor_us) params...
+    fields: RecBinders,
+    rec_args: Vec<RecArg>,  // in field order
+    result_indices: Vec<u32>,
+}
+
+struct ExpType {
+    head_name: u32,         // original ind name or nested container ind name
+    head_us: Vec<u32>,      // level args for head_name
+    param_args: Vec<u32>,   // variables of the parameters for orig, container params for aux
+    applied_head: u32,      // Const(head_name, head_us) param_args...
+    indices: RecBinders,
+    sort: u32,              // what follows the indices
+    ctor_start: u64,
+    ctor_count: u64,
+}
+
+// What every recursor type and every rule of a block starts with: the parameters, one motive for each of
+// `all_types` and one minor premise for each constructor.
+struct RecPrefix {
+    binders: RecBinders,
+    num_params: u64,
+    num_motives: u64,
+    known: Vec<u32>,        // see RecTele.pass_prefix
+}
+
+fn RecPrefix.motive(p: RecPrefix, t: u64) -> u32 {
+    p.binders.fvars[p.num_params + t]
+}
+
+fn RecPrefix.minor(p: RecPrefix, ctor: u64) -> u32 {
+    p.binders.fvars[p.num_params + p.num_motives + ctor]
+}
+
+fn RecPrefix.part(p: RecPrefix, i: u64) -> str {
+    if i < p.num_params { "parameter" } else if i < p.num_params + p.num_motives { "motive" } else { "minor premise" }
+}
+
+// ---------- small helpers ----------
+
+fn rec_copy_const_us(es: ExprStore, env: Env, const_id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    es.copy_const_us(env, const_id, mut out)
+    out
+}
+
+fn rec_lvl_equiv(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    if l1 == l2 || ls.level_struct_eq(env, l1, l2) {
+        return true
+    }
+    ls.is_equiv(env, l1, l2)
+}
+
+fn rec_levels_vec_equiv(mut ls: LevelStore, env: Env, a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    for i in 0..n {
+        if !rec_lvl_equiv(mut ls, env, a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn rec_unwrap_let(mut tc: TypeChecker, env: Env, e: u32) -> u32 {
+    let cur = e
+    let steps = 0u32
+    while steps < 256 {
+        let n = tc.es.get(env, cur)
+        if n.tag == EXPR_LET {
+            cur = tc.es.instantiate_one(env, n.d, n.c)
+            steps += 1
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+// Whether a declared term is the expected one. No rule of the block's recursors has been
+// checked yet, so none may run:
+// - Equal up to the names and infos of binders is enough.
+// - If neither side mentions a recursor of the block, `tc.is_def_eq` decides. It runs only
+//   what earlier blocks declare, which is valid. DECL_IND and DECL_CTOR have no rules.
+// - Otherwise the terms count as different.
+fn rec_safe_def_eq(
+    mut tc: TypeChecker,
+    env: Env,
+    e1: u32,
+    e2: u32,
+    cur_rec_names: [u32],
+) -> bool needs { Pages } fails { KernelError } {
+    if e1 == e2 || tc.es.expr_alpha_eq_fast(tc.ls, env, e1, e2) {
+        return true
+    }
+    if ind_expr_mentions_any(tc.es, env, e1, cur_rec_names) || ind_expr_mentions_any(tc.es, env, e2, cur_rec_names) {
+        return false
+    }
+    tc.is_def_eq(env, e1, e2)?
+}
+
+// The type of `decl` at the universe arguments `us`.
+fn rec_type_at(mut tc: TypeChecker, env: Env, decl: DeclEntry, us: [u32], ctx: str) -> u32 fails { KernelError } {
+    let lparams = decl_lparams_view(env, decl)
+    if lparams.len() != us.len() {
+        fail KernelError.make("UniverseMismatch", "$ctx: wrong number of universe arguments")
+    }
+    for i in 0..us.len() {
+        let l = tc.ls.get(env, us[i])
+        if l.tag != LVL_PARAM || l.a != lparams[i] {
+            return tc.es.subst_level_params(mut tc.ls, env, decl.type_expr, lparams, us)
+        }
+    }
+    decl.type_expr
+}
+
+// The binder that the type `e` starts with.
+fn rec_binder(mut tc: TypeChecker, env: Env, e: u32, ctx: str, what: str) -> ExprNode needs { Pages } fails { KernelError } {
+    let reduced = tc.whnf(env, e)?
+    let n = tc.es.get(env, reduced)
+    if n.tag != EXPR_FORALL {
+        fail KernelError.make("InvalidRecursor", "$ctx: missing $what binder")
+    }
+    n
+}
+
+// The inductive type `decl` at the given universe arguments and parameters. If `param_tys`
+// is not empty, its parameters must have these types.
+fn rec_type_entry(
+    mut tc: TypeChecker,
+    env: Env,
+    decl: DeclEntry,
+    us: Vec<u32>,
+    params: Vec<u32>,
+    param_tys: Vec<u32>,
+    cur_rec_names: [u32],
+    ctx: str,
+) -> ExpType needs { Pages } fails { KernelError } {
+    let cur = rec_type_at(mut tc, env, decl, us.view_of(), ctx)?
+    for p in 0..params.len() {
+        let n = rec_binder(mut tc, env, cur, ctx, "inductive parameter")?
+        if p < param_tys.len() && !rec_safe_def_eq(mut tc, env, n.b, param_tys[p], cur_rec_names)? {
+            fail KernelError.make("InvalidRecursor", "$ctx: mutual inductive parameter type mismatch")
+        }
+        cur = tc.es.instantiate_one(env, n.c, params[p])
+    }
+    let indices = RecBinders.new()
+    let i = 0u32
+    while i < env.ind_infos[decl.aux_idx.to_u64()].num_indices {
+        let n = rec_binder(mut tc, env, cur, ctx, "inductive index")?
+        let fvar = indices.open(mut tc, n.b)
+        cur = tc.es.instantiate_one(env, n.c, fvar)
+        i += 1
+    }
+    let head = tc.es.mk_const(tc.ls, env, decl.name, us.view_of())
+    ExpType {
+        head_name: decl.name,
+        head_us: us.clone(),
+        param_args: params.clone(),
+        applied_head: tc.es.mk_app_n(env, head, params.view_of()),
+        indices: move indices,
+        sort: cur,
+        ctor_start: 0,
+        ctor_count: 0,
+    }
+}
+
+// Check whether `expr` matches `exp_type`'s head applied to `exp_type`'s params
+// followed by its indices. Returns `Some(indices)` on match.
+fn rec_match_type_app(
+    mut tc: TypeChecker,
+    env: Env,
+    expr: u32,
+    exp_ty: ExpType,
+    cur_rec_names: [u32],
+) -> Option<Vec<u32>> needs { Pages } fails { KernelError } {
+    let args: Vec<u32> = []
+    let head = tc.es.unwind_app(env, expr, mut args)
+    let hn = tc.es.get(env, head)
+    if hn.tag != EXPR_CONST || hn.a != exp_ty.head_name {
+        return .None
+    }
+    let us = rec_copy_const_us(tc.es, env, head)
+    if !rec_levels_vec_equiv(mut tc.ls, env, us.view_of(), exp_ty.head_us.view_of()) {
+        return .None
+    }
+    let np = exp_ty.param_args.len()
+    if args.len() != np + exp_ty.indices.len() {
+        return .None
+    }
+    for i in 0..np {
+        if !rec_safe_def_eq(mut tc, env, args[i], exp_ty.param_args[i], cur_rec_names)? {
+            return .None
+        }
+    }
+    .Some(args.slice(np, args.len()))
+}
+
+// Whether `major` is `ty` at the variables `idx`, which have the types of its indices.
+fn rec_is_major(
+    mut tc: TypeChecker,
+    env: Env,
+    major: u32,
+    ty: ExpType,
+    idx: RecBinders,
+    cur_rec_names: [u32],
+) -> bool needs { Pages } fails { KernelError } {
+    if ty.indices.len() != idx.len() { return false }
+    let .Some(args) = rec_match_type_app(mut tc, env, major, ty, cur_rec_names)? else { return false }
+    for i in 0..idx.len() {
+        let index_ty = tc.es.instantiate_rev(
+            env, tc.es.abstract_range(env, ty.indices.tys[i], ty.indices.ids[0..i]), idx.fvars[0..i],
+        )
+        if !rec_safe_def_eq(mut tc, env, idx.tys[i], index_ty, cur_rec_names)?
+            || !rec_safe_def_eq(mut tc, env, args[i], idx.fvars[i], cur_rec_names)?
+        {
+            return false
+        }
+    }
+    true
+}
+
+// A telescope that is opened binder by binder. The variables of the binders
+// already passed are still loose in `rest`; `vars` has their values, outermost
+// first. A domain gets all of them at once, so each part of the telescope is
+// rebuilt once and not once per binder before it.
+struct RecTele {
+    rest: u32,
+    vars: Vec<u32>,
+}
+
+fn RecTele.new(e: u32) -> RecTele {
+    RecTele { rest: e, vars: [] }
+}
+
+// Puts the values of the variables into `e`, a domain or the rest.
+fn RecTele.open(t: RecTele, mut tc: TypeChecker, env: Env, e: u32) -> u32 {
+    tc.es.instantiate_rev(env, e, t.vars.view_of())
+}
+
+// Passes a binder, `kind` is EXPR_FORALL or EXPR_LAM. Returns its domain, not opened yet.
+// The caller pushes the value of the variable.
+fn RecTele.next(mut t: RecTele, mut tc: TypeChecker, env: Env, kind: u8, ctx: str, what: str) -> u32 fails { KernelError } {
+    if kind == EXPR_FORALL && tc.es.get(env, t.rest).tag == EXPR_LET {
+        let opened = t.open(mut tc, env, t.rest)
+        t.rest = rec_unwrap_let(mut tc, env, opened)
+        t.vars.clear()
+    }
+    let n = tc.es.get(env, t.rest)
+    if n.tag != kind {
+        fail KernelError.make("InvalidRecursor", "$ctx: missing $what binder")
+    }
+    t.rest = n.c
+    n.b
+}
+
+// Passes the parameters, motives and minor premises, which must have the
+// expected types. All recursors and rules of a block start with these binders
+// and put in the same variables, so the same unopened domain at the same place
+// is the same type: `known` has the last one that matched.
+fn RecTele.pass_prefix(
+    mut t: RecTele,
+    mut tc: TypeChecker,
+    env: Env,
+    mut p: RecPrefix,
+    kind: u8,
+    cur_rec_names: [u32],
+    ctx: str,
+) needs { Pages } fails { KernelError } {
+    let i = 0u64
+    while i < p.binders.len() {
+        let part = p.part(i)
+        let dom = t.next(mut tc, env, kind, ctx, part)?
+        if p.known[i] != dom {
+            let opened = t.open(mut tc, env, dom)
+            if !rec_safe_def_eq(mut tc, env, opened, p.binders.tys[i], cur_rec_names)? {
+                fail KernelError.make("InvalidRecursor", "$ctx: $part type mismatch")
+            }
+            p.known[i] = dom
+        }
+        t.vars.push(p.binders.fvars[i])
+        i += 1
+    }
+}
+
+// The one of `all_types` that `e` is, and the indices it is applied to. `e` is the type of a field, below its
+// arguments. If `e` is a new nested container, all types of its block are added first.
+fn rec_field_target(
+    mut tc: TypeChecker,
+    env: Env,
+    e: u32,
+    orig_names: [u32],
+    param_fvars: [u32],
+    mut all_types: Vec<ExpType>,
+    cur_rec_names: [u32],
+    ctx: str,
+) -> Option<(u64, Vec<u32>)> needs { Pages } fails { KernelError } {
+    let args: Vec<u32> = []
+    let head = tc.es.unwind_app(env, e, mut args)
+    let hn = tc.es.get(env, head)
+    let decl_id = if hn.tag == EXPR_CONST { env.find_decl_id(hn.a) } else { NONE_U32 }
+    if decl_id == NONE_U32 || env.decls[decl_id.to_u64()].kind != DECL_IND {
+        return .None
+    }
+    let info = env.ind_infos[env.decls[decl_id.to_u64()].aux_idx.to_u64()]
+    let np = info.num_params.to_u64()
+    if args.len() != np + info.num_indices.to_u64() {
+        return .None
+    }
+    let params = args.slice(0, np)
+    let is_nested = !ind_u32_slice_contains(orig_names, hn.a)
+    if is_nested {
+        let mentions = false
+        for p in params.view_of() { mentions = mentions || ind_expr_mentions_any(tc.es, env, p, orig_names) }
+        if !mentions { return .None }
+        // They become part of a type that is outside of the constructor's binders.
+        for p in params.view_of() {
+            if ind_has_other_fvar(tc.es, env, p, param_fvars) {
+                fail KernelError.make("InvalidRecursor", "$ctx: nested inductive parameter depends on a local variable")
+            }
+        }
+    }
+
+    let is_new = false
+    let t = 0u64
+    loop {
+        if t == all_types.len() {
+            if is_new || !is_nested {
+                fail KernelError.make("InvalidRecursor", "$ctx: field type is not in the list of its own block")
+            }
+            is_new = true
+            let us = rec_copy_const_us(tc.es, env, head)
+            for m in 0..info.all_len {
+                if all_types.len() - orig_names.len() >= MAX_AUX_TYPES {
+                    fail KernelError.make("ResourceLimit", "$ctx: nested inductive expansion limit exceeded")
+                }
+                let m_id = env.find_decl_id(env.decl_names_pool[(info.all_off + m).to_u64()])
+                if m_id == NONE_U32 || env.decls[m_id.to_u64()].kind != DECL_IND {
+                    fail KernelError.make("InvalidRecursor", "$ctx: container mutual member is not inductive")
+                }
+                let member = tc.window.decl(env, m_id)
+                if member.aux_idx.to_u64() >= env.ind_infos.len() {
+                    fail KernelError.make("InvalidRecursor", "$ctx: container aux_idx out of bounds")
+                }
+                if env.ind_infos[member.aux_idx.to_u64()].num_params != info.num_params {
+                    fail KernelError.make("InvalidRecursor", "$ctx: container parameter count mismatch")
+                }
+                all_types.push(rec_type_entry(mut tc, env, member, us, params, [], cur_rec_names, ctx)?)
+            }
+            continue
+        }
+        if rec_match_type_app(mut tc, env, e, all_types[t], cur_rec_names)? is .Some(indices) {
+            for i in indices.view_of() {
+                if ind_expr_mentions_any(tc.es, env, i, orig_names) {
+                    fail KernelError.make("InvalidRecursor", "$ctx: recursive occurrence mentions the block in an index")
+                }
+            }
+            return .Some((t, indices))
+        }
+        t += 1
+    }
+}
+
+// Finds the recursive arguments of a constructor, and the nested containers that they need.
+fn rec_read_fields(
+    mut tc: TypeChecker,
+    env: Env,
+    mut c: ExpCtor,
+    orig_names: [u32],
+    param_fvars: [u32],
+    mut all_types: Vec<ExpType>,
+    cur_rec_names: [u32],
+    ctx: str,
+) needs { Pages } fails { KernelError } {
+    let f = 0u64
+    while f < c.fields.len() {
+        if ind_expr_mentions_any(tc.es, env, c.fields.tys[f], orig_names) {
+            let args = RecBinders.new()
+            let cur = tc.whnf(env, c.fields.tys[f])?
+            let n = tc.es.get(env, cur)
+            while n.tag == EXPR_FORALL && args.len() < MAX_POS_DEPTH.to_u64() {
+                let fvar = args.open(mut tc, n.b)
+                cur = tc.whnf(env, tc.es.instantiate_one(env, n.c, fvar))?
+                n = tc.es.get(env, cur)
+            }
+            if n.tag == EXPR_FORALL {
+                fail KernelError.make("ResourceLimit", "$ctx: recursive field has too many arguments")
+            }
+            if rec_field_target(mut tc, env, cur, orig_names, param_fvars, mut all_types, cur_rec_names, ctx)? is .Some(found) {
+                let (target, indices) = found
+                if target >= orig_names.len() && args.len() > MAX_NESTED_DEPTH {
+                    fail KernelError.make("ResourceLimit", "$ctx: nested telescope too deep")
+                }
+                c.rec_args.push(RecArg { field: f, target_type: target, args: move args, rec_indices: move indices })
+            }
+        }
+        f += 1
+    }
+}
+
+// Whether a type in Prop without other types in its block allows large elimination (subsingleton elimination).
+fn rec_is_subsingleton(mut tc: TypeChecker, env: Env, ctors: Vec<ExpCtor>) -> bool needs { Pages } fails { KernelError } {
+    if ctors.len() != 1 { return ctors.is_empty() }
+    let c = ctors[0]
+    for f in 0..c.fields.len() {
+        // A field that is no proof must be an index of the constructor's result.
+        if !tc.is_prop(env, c.fields.tys[f])? && !ind_u32_slice_contains(c.result_indices.view_of(), c.fields.fvars[f]) {
+            return false
+        }
+    }
+    true
+}
+
+// Expand one constructor declaration of `owner`, which is `all_types[owner_idx]`.
+fn rec_expand_ctor(
+    mut tc: TypeChecker,
+    env: Env,
+    owner_idx: u64,
+    owner: ExpType,
+    ctor_name: u32,
+    expected_cidx: u32,
+    ctx: str,
+) -> ExpCtor needs { Pages } fails { KernelError } {
+    let c_decl_id = env.find_decl_id(ctor_name)
+    if c_decl_id == NONE_U32 {
+        fail KernelError.make("InvalidRecursor", "$ctx: unknown constructor")
+    }
+    let c_decl = tc.window.decl(env, c_decl_id)
+    if c_decl.kind != DECL_CTOR {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor entry is not DECL_CTOR")
+    }
+    if c_decl.aux_idx.to_u64() >= env.ctor_infos.len() {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor aux_idx out of bounds")
+    }
+    let c_info = env.ctor_infos[c_decl.aux_idx.to_u64()]
+    if c_info.induct != owner.head_name {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor parent inductive mismatch")
+    }
+    if c_info.cidx != expected_cidx {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor index mismatch")
+    }
+    let np = owner.param_args.len()
+    if c_info.num_params.to_u64() != np {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor parameter count mismatch")
+    }
+    let cur = rec_type_at(mut tc, env, c_decl, owner.head_us.view_of(), ctx)?
+    for param in owner.param_args.view_of() {
+        let n = rec_binder(mut tc, env, cur, ctx, "constructor parameter")?
+        cur = tc.es.instantiate_one(env, n.c, param)
+    }
+    let fields = RecBinders.new()
+    while fields.len() < c_info.num_fields.to_u64() {
+        let n = rec_binder(mut tc, env, cur, ctx, "constructor field")?
+        let fvar = fields.open(mut tc, n.b)
+        cur = tc.es.instantiate_one(env, n.c, fvar)
+    }
+    let res_wt = tc.whnf(env, cur)?
+    let res_args: Vec<u32> = []
+    let res_head = tc.es.unwind_app(env, res_wt, mut res_args)
+    let rhn = tc.es.get(env, res_head)
+    if rhn.tag != EXPR_CONST || rhn.a != owner.head_name {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor result head mismatch")
+    }
+    let res_us = rec_copy_const_us(tc.es, env, res_head)
+    if !rec_levels_vec_equiv(mut tc.ls, env, res_us.view_of(), owner.head_us.view_of()) {
+        fail KernelError.make("UniverseMismatch", "$ctx: constructor result universe mismatch")
+    }
+    if res_args.len() != np + owner.indices.len() {
+        fail KernelError.make("InvalidRecursor", "$ctx: constructor result arity mismatch")
+    }
+    let ctor_head = tc.es.mk_const(tc.ls, env, ctor_name, owner.head_us.view_of())
+    ExpCtor {
+        owner_type: owner_idx,
+        orig_ctor_name: ctor_name,
+        applied_head: tc.es.mk_app_n(env, ctor_head, owner.param_args.view_of()),
+        fields: move fields,
+        rec_args: [],
+        result_indices: res_args.slice(np, res_args.len()),
+    }
+}
+
+// The type of the minor premise for `c`: `∀ fields hypotheses, motive indices (ctor fields)`.
+fn rec_minor_type(mut tc: TypeChecker, env: Env, prefix: RecPrefix, c: ExpCtor) -> u32 {
+    let binders = c.fields.clone()
+    for ra in c.rec_args.view_of() {
+        // `∀ args, motive indices (field args)`
+        let hyp = tc.es.mk_app_n(env, prefix.motive(ra.target_type), ra.rec_indices.view_of())
+        hyp = tc.es.mk_app(env, hyp, tc.es.mk_app_n(env, c.fields.fvars[ra.field], ra.args.fvars.view_of()))
+        let hyp_ty = ra.args.pis(mut tc, env, hyp)
+        let _ = binders.open(mut tc, hyp_ty)
+    }
+    let ret = tc.es.mk_app_n(env, prefix.motive(c.owner_type), c.result_indices.view_of())
+    ret = tc.es.mk_app(env, ret, tc.es.mk_app_n(env, c.applied_head, c.fields.fvars.view_of()))
+    binders.pis(mut tc, env, ret)
+}
+
+// Whether Lean owns the name, although an export may omit the recursor: `I.rec` for each inductive type, and
+// `I.rec_N` for the auxiliary types of a block, whose first type is I.
+fn is_reserved_rec_name(env: Env, name: u32) -> bool {
+    let part = env.names[name.to_u64()]
+    if !part.is_str() || !env.name_strs[part.str_idx()].starts_with("rec") { return false }
+    let owner = env.find_decl_id(part.pre).to_u64()
+    if owner >= env.decls.len() || env.decls[owner].kind != DECL_IND { return false }
+    let s = env.name_strs[part.str_idx()]
+    if s == "rec" { return true }
+    if owner > 0 && env.decls[owner - 1].block_order == env.decls[owner].block_order { return false }
+    // More than MAX_AUX_TYPES are not accepted.
+    let n = 1u64
+    while n <= env.ind_infos[env.decls[owner].aux_idx.to_u64()].num_nested.to_u64() && n <= MAX_AUX_TYPES {
+        if s == "rec_$n" { return true }
+        n += 1
+    }
+    false
+}
+
+// Validate a single inductive block. An export may omit its recursors, but not some of them.
+fn validate_ind_block(
+    mut tc: TypeChecker,
+    env: Env,
+    bstart: u32,
+    bend: u32,
+) needs { Pages } fails { KernelError } {
+    let ind_decl_ids: Vec<u32> = []
+    let rec_decl_ids: Vec<u32> = []
+    // `rec_safe_def_eq` never reduces these.
+    let cur_rec_names: Vec<u32> = []
+    for d in bstart..bend {
+        let decl = env.decls[d.to_u64()]
+        if decl.kind == DECL_IND {
+            ind_decl_ids.push(d)
+        } else if decl.kind == DECL_REC {
+            rec_decl_ids.push(d)
+            cur_rec_names.push(decl.name)
+        }
+    }
+    if ind_decl_ids.len() == 0 {
+        fail KernelError.make("InvalidRecursor", "recursor block has no inductive types")
+    }
+
+    let first_ind = tc.window.decl(env, ind_decl_ids[0])
+    let ctx = env.name_to_str(first_ind.name)
+    let first_info = env.ind_infos[first_ind.aux_idx.to_u64()]
+    let n_orig = ind_decl_ids.len()
+    let num_params = first_info.num_params
+    let block_order = first_ind.block_order
+    let ind_lparams = decl_lparams_view(env, first_ind)
+    check_dup_lparams(env, ind_lparams, "$ctx: ")?
+
+    // Collect original inductive names.
+    let orig_names = Vec.with_capacity<u32>(n_orig)
+    for id in ind_decl_ids.view_of() {
+        let idecl = env.decls[id.to_u64()]
+        if env.ind_infos[idecl.aux_idx.to_u64()].num_params != num_params {
+            fail KernelError.make("InvalidRecursor", "$ctx: mutual inductive parameter count mismatch")
+        }
+        if !ind_u32_slices_eq(decl_lparams_view(env, idecl), ind_lparams) {
+            fail KernelError.make("UniverseMismatch", "$ctx: mutual inductive level parameter mismatch")
+        }
+        if idecl.block_order != block_order {
+            fail KernelError.make("InvalidRecursor", "$ctx: mutual inductive block_order mismatch")
+        }
+        orig_names.push(idecl.name)
+    }
+    // Verify each inductive's `all` list matches `orig_names` in exact order.
+    for id in ind_decl_ids.view_of() {
+        let iinfo = env.ind_infos[env.decls[id.to_u64()].aux_idx.to_u64()]
+        let a_off = iinfo.all_off.to_u64()
+        let a_len = iinfo.all_len.to_u64()
+        if !ind_u32_slices_eq(env.decl_names_pool.view_of()[a_off..a_off + a_len], orig_names.view_of()) {
+            fail KernelError.make("InvalidRecursor", "$ctx: inductive all list mismatch")
+        }
+    }
+
+    tc.reset(block_order, ind_lparams)
+
+    // Create universe level parameter exprs for the original block.
+    let ind_us = Vec.with_capacity<u32>(ind_lparams.len())
+    for lp in ind_lparams { ind_us.push(tc.ls.mk_param(env, lp)) }
+
+    // Open shared parameter telescope from the first inductive type.
+    let params = RecBinders.new()
+    let pcur = first_ind.type_expr
+    while params.len() < num_params.to_u64() {
+        let n = rec_binder(mut tc, env, pcur, ctx, "inductive parameter")?
+        let fvar = params.open(mut tc, n.b)
+        pcur = tc.es.instantiate_one(env, n.c, fvar)
+    }
+
+    // Build `ExpType` entries for all original inductives and check sort levels match.
+    let all_types: Vec<ExpType> = []
+    let ind_lvl = 0u32
+    for id in ind_decl_ids.view_of() {
+        let entry = rec_type_entry(
+            mut tc, env, tc.window.decl(env, id), ind_us, params.fvars, params.tys, cur_rec_names.view_of(), ctx,
+        )?
+        let lvl = tc.ensure_sort(env, entry.sort)?
+        if all_types.is_empty() {
+            ind_lvl = lvl
+        } else if !rec_lvl_equiv(mut tc.ls, env, ind_lvl, lvl) {
+            fail KernelError.make("UniverseMismatch", "$ctx: mutual inductive types must live in the same universe")
+        }
+        all_types.push(move entry)
+    }
+
+    // BFS-expand constructors for original inductives and any discovered nested aux inductives.
+    let all_ctors: Vec<ExpCtor> = []
+    let ti = 0u64
+    while ti < all_types.len() {
+        let h_decl = env.decls[env.find_decl_id(all_types[ti].head_name).to_u64()]
+        if h_decl.aux_idx.to_u64() >= env.ind_infos.len() {
+            fail KernelError.make("InvalidRecursor", "$ctx: inductive aux_idx out of bounds")
+        }
+        let h_info = env.ind_infos[h_decl.aux_idx.to_u64()]
+        let c_off = h_info.ctors_off.to_u64()
+        let c_len = h_info.ctors_len.to_u64()
+        if c_off + c_len > env.decl_names_pool.len() {
+            fail KernelError.make("InvalidRecursor", "$ctx: inductive ctors pool out of bounds")
+        }
+        all_types[ti].ctor_start = all_ctors.len()
+        all_types[ti].ctor_count = c_len
+        for ci in 0..c_len {
+            if all_ctors.len() >= MAX_EXP_CTORS {
+                fail KernelError.make("ResourceLimit", "$ctx: too many constructors during recursor expansion")
+            }
+            let ec = rec_expand_ctor(mut tc, env, ti, all_types[ti], env.decl_names_pool[c_off + ci], ci.to_u32(), ctx)?
+            rec_read_fields(
+                mut tc, env, mut ec, orig_names.view_of(), params.fvars.view_of(), mut all_types, cur_rec_names.view_of(), ctx,
+            )?
+            all_ctors.push(move ec)
+        }
+        ti += 1
+    }
+
+    let n_total_types = all_types.len()
+    let n_total_ctors = all_ctors.len()
+
+    // Check `num_nested` of every type.
+    for id in ind_decl_ids.view_of() {
+        let idecl = env.decls[id.to_u64()]
+        if env.ind_infos[idecl.aux_idx.to_u64()].num_nested.to_u64() != n_total_types - n_orig {
+            let name = env.name_to_str(idecl.name)
+            fail KernelError.make("InvalidRecursor", "$name: inductive num_nested mismatch")
+        }
+    }
+
+    // Check the declared recursor count equals the number of types.
+    if rec_decl_ids.is_empty() { return }
+    if rec_decl_ids.len() != n_total_types {
+        fail KernelError.make("InvalidRecursor", "$ctx: wrong number of recursors declared for inductive block")
+    }
+
+    // Determine large vs small elimination and K-like reduction flag.
+    // In 3.2 the inductive checker validates explicit flags. The older
+    // format derives both properties from the constructor telescopes.
+    let explicit_flags = env.format_version == "3.2.0"
+    let has_large_elim = if explicit_flags {
+        first_info.has_large_elim
+    } else {
+        tc.ls.is_nonzero(env, ind_lvl) || (n_total_types == 1 && rec_is_subsingleton(mut tc, env, all_ctors)?)
+    }
+    let expected_k = if explicit_flags { first_info.is_k } else {
+        tc.ls.is_zero(env, ind_lvl) && n_total_types == 1 && n_total_ctors == 1 && all_ctors[0].fields.len() == 0
+    }
+
+    // Read and validate metadata & level params of every declared recursor.
+    let rec_lparams = decl_lparams_view(env, env.decls[rec_decl_ids[0].to_u64()])
+    check_dup_lparams(env, rec_lparams, "$ctx: ")?
+    if has_large_elim {
+        if rec_lparams.len() != ind_lparams.len() + 1 {
+            fail KernelError.make("UniverseMismatch", "$ctx: recursor missing elimination universe parameter")
+        }
+        if !ind_u32_slices_eq(rec_lparams[1..rec_lparams.len()], ind_lparams) {
+            fail KernelError.make("UniverseMismatch", "$ctx: recursor universe parameters do not match inductive")
+        }
+    } else {
+        if !ind_u32_slices_eq(rec_lparams, ind_lparams) {
+            fail KernelError.make("UniverseMismatch", "$ctx: small-eliminating recursor must not add an elimination universe parameter")
+        }
+    }
+
+    // Create universe level parameter exprs for the recursors' own lparams.
+    let rec_us = Vec.with_capacity<u32>(rec_lparams.len())
+    for lp in rec_lparams { rec_us.push(tc.ls.mk_param(env, lp)) }
+    let elim_sort = tc.es.mk_sort(tc.ls, env, if has_large_elim { rec_us[0] } else { LevelStore.mk_zero() })
+
+    // Build the expected types of the motives and of the minor premises, which are in `all_ctors` order.
+    let prefix = RecPrefix {
+        binders: move params,
+        num_params: num_params.to_u64(),
+        num_motives: n_total_types,
+        known: Vec.filled<u32>(num_params.to_u64() + n_total_types + n_total_ctors, NONE_U32),
+    }
+    for ty in all_types.view_of() {
+        let binders = ty.indices.clone()
+        let major = tc.es.mk_app_n(env, ty.applied_head, ty.indices.fvars.view_of())
+        let _ = binders.open(mut tc, major)
+        let motive = binders.pis(mut tc, env, elim_sort)
+        let _ = prefix.binders.open(mut tc, motive)
+    }
+    for c in all_ctors.view_of() {
+        let minor = rec_minor_type(mut tc, env, prefix, c)
+        let _ = prefix.binders.open(mut tc, minor)
+    }
+
+    // Check every declared recursor's basic metadata, lparams, all, counts, k, and full type,
+    // and establish the bijection between the recursors and `all_types`.
+    let type_to_rec_name = Vec.filled<u32>(n_total_types, NONE_U32)
+    let matched_types = Vec.with_capacity<u64>(n_total_types) // for each recursor
+    for rec_id in rec_decl_ids.view_of() {
+        let rdecl = tc.window.decl(env, rec_id)
+        let rname_str = env.name_to_str(rdecl.name)
+        if rdecl.aux_idx.to_u64() >= env.rec_infos.len() {
+            fail KernelError.make("InvalidRecursor", "$rname_str: invalid recursor aux_idx")
+        }
+        let rinfo = env.rec_infos[rdecl.aux_idx.to_u64()]
+        if !ind_u32_slices_eq(decl_lparams_view(env, rdecl), rec_lparams) {
+            fail KernelError.make("UniverseMismatch", "$rname_str: recursor levelParams mismatch")
+        }
+        validate_expr(mut tc.es, tc.ls, env, rdecl.type_expr, rec_lparams, "$rname_str: ", "recursor type", false)?
+
+        let a_off = rinfo.all_off.to_u64()
+        let a_len = rinfo.all_len.to_u64()
+        if a_off + a_len > env.decl_names_pool.len() {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor all pool out of bounds")
+        }
+        if !ind_u32_slices_eq(env.decl_names_pool.view_of()[a_off..a_off + a_len], orig_names.view_of()) {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor all list mismatch")
+        }
+        if rinfo.num_params != num_params {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor numParams mismatch")
+        }
+        if rinfo.num_motives.to_u64() != n_total_types {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor numMotives mismatch")
+        }
+        if rinfo.num_minors.to_u64() != n_total_ctors {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor numMinors mismatch")
+        }
+        if rinfo.k != expected_k {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor k flag mismatch")
+        }
+        if rinfo.rules_off.to_u64() + rinfo.rules_len.to_u64() > env.rec_rules.len() {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor rules out of bounds")
+        }
+
+        let tele = RecTele.new(rdecl.type_expr)
+        tele.pass_prefix(mut tc, env, mut prefix, EXPR_FORALL, cur_rec_names.view_of(), rname_str)?
+
+        // Peel `rinfo.num_indices` index binders and 1 major premise binder.
+        let idx = RecBinders.new()
+        while idx.len() < rinfo.num_indices.to_u64() {
+            let raw_dom = tele.next(mut tc, env, EXPR_FORALL, rname_str, "index")?
+            let dom = tele.open(mut tc, env, raw_dom)
+            tele.vars.push(idx.open(mut tc, dom))
+        }
+        let maj_dom = tele.next(mut tc, env, EXPR_FORALL, rname_str, "major premise")?
+        maj_dom = tele.open(mut tc, env, maj_dom)
+        let maj_fv = tc.es.mk_fvar(tc.push_local(0, maj_dom, NONE_U32))
+        tele.vars.push(maj_fv)
+        let final_body = tele.open(mut tc, env, tele.rest)
+        maj_dom = if ind_expr_mentions_any(tc.es, env, maj_dom, cur_rec_names.view_of()) {
+            rec_unwrap_let(mut tc, env, maj_dom)
+        } else {
+            tc.whnf(env, maj_dom)?
+        }
+
+        // Identify the unique unmatched target type eliminated by this recursor.
+        let matched = 0u64
+        while matched < n_total_types && (type_to_rec_name[matched] != NONE_U32
+            || !rec_is_major(mut tc, env, maj_dom, all_types[matched], idx, cur_rec_names.view_of())?) {
+            matched += 1
+        }
+        if matched == n_total_types {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor major premise does not match any inductive in block")
+        }
+        // Verify return type: `motive idx... major`
+        let exp_ret = tc.es.mk_app(env, tc.es.mk_app_n(env, prefix.motive(matched), idx.fvars.view_of()), maj_fv)
+        if !rec_safe_def_eq(mut tc, env, final_body, exp_ret, cur_rec_names.view_of())? {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor return type mismatch")
+        }
+        // Lean reserves I.rec for each original inductive and I.rec_N
+        // under the first inductive for the nested auxiliary types.
+        let part = env.names[rdecl.name.to_u64()]
+        let owner = if matched < n_orig { orig_names[matched] } else { first_ind.name }
+        let expected_part = if matched < n_orig {
+            "rec"
+        } else {
+            let ordinal = matched - n_orig + 1
+            "rec_$ordinal"
+        }
+        if !part.is_str() || part.pre != owner || env.name_strs[part.str_idx()] != expected_part {
+            fail KernelError.make("InvalidRecursor", "$rname_str: unexpected recursor name for this inductive")
+        }
+        type_to_rec_name[matched] = rdecl.name
+        matched_types.push(matched)
+    }
+
+    // Now validate every computation rule (count, ctor bijection, nfields, full RHS)
+    // for every declared recursor in the block.
+    let rsi = 0u64
+    while rsi < rec_decl_ids.len() {
+        let rdecl = env.decls[rec_decl_ids[rsi].to_u64()]
+        let rname_str = env.name_to_str(rdecl.name)
+        let rinfo = env.rec_infos[rdecl.aux_idx.to_u64()]
+        let target_ty = all_types[matched_types[rsi]]
+        rsi += 1
+        // Small eliminators in format 3.2 have no computation rules.
+        if explicit_flags && !has_large_elim {
+            if rinfo.rules_len != 0 {
+                fail KernelError.make("InvalidRecursor", "$rname_str: small eliminator has computation rules")
+            }
+            continue
+        }
+        if rinfo.rules_len.to_u64() != target_ty.ctor_count {
+            fail KernelError.make("InvalidRecursor", "$rname_str: recursor rule count mismatch")
+        }
+
+        let ctx = "$rname_str: recursor rule rhs" // for the messages about it
+        let seen_ctors = Vec.filled<bool>(target_ty.ctor_count, false)
+        let rule_i = 0u32
+        while rule_i < rinfo.rules_len {
+            let rule = tc.window.rule(env, rinfo.rules_off + rule_i)
+            rule_i += 1
+            validate_expr(mut tc.es, tc.ls, env, rule.rhs, rec_lparams, "$rname_str: ", "recursor rule rhs", false)?
+
+            // Find the unique constructor of `target_ty` matching `rule.ctor`.
+            let c_rel = 0u64
+            while c_rel < target_ty.ctor_count && all_ctors[target_ty.ctor_start + c_rel].orig_ctor_name != rule.ctor {
+                c_rel += 1
+            }
+            if c_rel == target_ty.ctor_count {
+                fail KernelError.make("InvalidRecursor", "$rname_str: recursor rule references unexpected constructor")
+            }
+            if seen_ctors[c_rel] {
+                fail KernelError.make("InvalidRecursor", "$rname_str: duplicate recursor rule for constructor")
+            }
+            seen_ctors[c_rel] = true
+
+            let c = all_ctors[target_ty.ctor_start + c_rel]
+            let nf = c.fields.len()
+            if rule.nfields.to_u64() != nf {
+                fail KernelError.make("InvalidRecursor", "$rname_str: recursor rule nfields mismatch")
+            }
+
+            let tele = RecTele.new(rule.rhs)
+            tele.pass_prefix(mut tc, env, mut prefix, EXPR_LAM, cur_rec_names.view_of(), ctx)?
+            for f in 0..nf {
+                let raw_dom = tele.next(mut tc, env, EXPR_LAM, ctx, "field")?
+                let dom = tele.open(mut tc, env, raw_dom)
+                if !rec_safe_def_eq(mut tc, env, dom, c.fields.tys[f], cur_rec_names.view_of())? {
+                    fail KernelError.make("InvalidRecursor", "$ctx: field type mismatch")
+                }
+                tele.vars.push(c.fields.fvars[f])
+            }
+
+            // Verify RHS body is strictly:
+            //   minor_fvar[of the constructor] fields... hypotheses...
+            let body_args: Vec<u32> = []
+            let body_head = tc.es.unwind_app(env, tele.open(mut tc, env, tele.rest), mut body_args)
+            if body_head != prefix.minor(target_ty.ctor_start + c_rel) {
+                fail KernelError.make("InvalidRecursor", "$ctx: head does not match minor premise")
+            }
+            if body_args.len() != nf + c.rec_args.len() {
+                fail KernelError.make("InvalidRecursor", "$ctx: application arity mismatch")
+            }
+            if !ind_u32_slices_eq(body_args[0..nf], c.fields.fvars.view_of()) {
+                fail KernelError.make("InvalidRecursor", "$ctx: field argument mismatch")
+            }
+            let ih = 0u64
+            while ih < c.rec_args.len() {
+                let ra = c.rec_args[ih]
+                let ih_tele = RecTele.new(body_args[nf + ih])
+                ih += 1
+                for y in 0..ra.args.len() {
+                    let raw_dom = ih_tele.next(mut tc, env, EXPR_LAM, ctx, "hypothesis")?
+                    let dom = ih_tele.open(mut tc, env, raw_dom)
+                    if !rec_safe_def_eq(mut tc, env, dom, ra.args.tys[y], cur_rec_names.view_of())? {
+                        fail KernelError.make("InvalidRecursor", "$ctx: hypothesis binder type mismatch")
+                    }
+                    ih_tele.vars.push(ra.args.fvars[y])
+                }
+                // The body of a hypothesis must be strictly:
+                //   rec_for[target_type][rec_us] params... motives... minors... rec_indices... (field args...)
+                let ih_args: Vec<u32> = []
+                let ih_head = tc.es.unwind_app(env, ih_tele.open(mut tc, env, ih_tele.rest), mut ih_args)
+                let ih_hn = tc.es.get(env, ih_head)
+                if ih_hn.tag != EXPR_CONST || ih_hn.a != type_to_rec_name[ra.target_type] {
+                    fail KernelError.make("InvalidRecursor", "$ctx: recursive call head mismatch")
+                }
+                let ih_us = rec_copy_const_us(tc.es, env, ih_head)
+                if !rec_levels_vec_equiv(mut tc.ls, env, ih_us.view_of(), rec_us.view_of()) {
+                    fail KernelError.make("UniverseMismatch", "$ctx: recursive call universe mismatch")
+                }
+                let n_prefix = prefix.binders.len()
+                let n_idx = ra.rec_indices.len()
+                if ih_args.len() != n_prefix + n_idx + 1 {
+                    fail KernelError.make("InvalidRecursor", "$ctx: recursive call arity mismatch")
+                }
+                for i in 0..n_prefix {
+                    if ih_args[i] != prefix.binders.fvars[i] {
+                        let part = prefix.part(i)
+                        fail KernelError.make("InvalidRecursor", "$ctx: recursive call $part mismatch")
+                    }
+                }
+                for i in 0..n_idx {
+                    if !rec_safe_def_eq(mut tc, env, ih_args[n_prefix + i], ra.rec_indices[i], cur_rec_names.view_of())? {
+                        fail KernelError.make("InvalidRecursor", "$ctx: recursive call index mismatch")
+                    }
+                }
+                let exp_major = tc.es.mk_app_n(env, c.fields.fvars[ra.field], ra.args.fvars.view_of())
+                if !rec_safe_def_eq(mut tc, env, ih_args[n_prefix + n_idx], exp_major, cur_rec_names.view_of())? {
+                    fail KernelError.make("InvalidRecursor", "$ctx: recursive call major mismatch")
+                }
+            }
+        }
+    }
+}
+
+// ---------- direct comparison ----------
+//
+// Lean builds a recursor out of the types of the constructors: apart from
+// binder names, every binder of its type and rules is a parameter, an index or
+// a field again, with the variables renumbered. RecDirect compares the parsed
+// terms in this way. It opens no binder and creates no term.
+//
+// It accepts a block only if every type and rule equals the one that
+// `validate_ind_block` builds, up to binder names and infos, so that function
+// would accept the block as well. It never rejects. Nested types, unusual
+// forms and huge terms are left to `validate_ind_block`.
+
+const DIRECT_FUEL: u32 = 400
+const DIRECT_STEPS: u64 = 1_000_000
+const DIRECT_MEMO: u64 = 48
+
+@derive(Copy, std.Eq)
+struct DirectType {
+    name: u32,
+    rec_name: u32,
+    num_indices: u64,
+    indices: u32,     // the type, below its parameters
+    level: u32,
+    ctors: u64,       // position of its first constructor
+    num_ctors: u64,
+}
+
+@derive(Copy, std.Eq)
+struct DirectCtor {
+    name: u32,
+    owner: u64,
+    fields: u64,      // position of its first field
+    num_fields: u64,
+    result: u32,      // the result type, below parameters and fields
+}
+
+@derive(Copy, std.Eq)
+struct DirectField {
+    ty: u32,
+    target: u32,      // the type it recurses on, or NONE_U32
+    arity: u64,       // number of arguments of a recursive field
+    result: u32,      // its result type, below those arguments
+}
+
+// That `a` is `b` below `o` binders, in the comparison with this number.
+@repr(C)
+@derive(Copy)
+struct DirectSame {
+    b: u32,
+    o: u32,
+    a: u32,
+    stamp: u32,
+}
+
+struct RecDirect {
+    window: Window, // while it reads a block
+    ls: LevelStore,
+    types: Vec<DirectType>,
+    ctors: Vec<DirectCtor>,
+    fields: Vec<DirectField>,
+    params: Vec<u32>,
+    prefix: Vec<u32>, // binder types of the parameters, motives and minors
+    context: Vec<u32>,
+    clean: Seen, // terms without a type of this block
+    memo: Vec<DirectSame>, // as in Seen, one place for each `b` and `o`
+    stamp: u32,
+    visits: u64,
+    steps: u64,
+    // Variables below `near` keep their index, those from there to `far` are
+    // raised by `up1` and the others by `up2`.
+    near: u64,
+    far: u64,
+    up1: u64,
+    up2: u64,
+}
+
+fn RecDirect.new(env: Env) -> RecDirect {
+    RecDirect {
+        window: Window.none(),
+        ls: LevelStore.new(env),
+        types: [],
+        ctors: [],
+        fields: [],
+        params: [],
+        prefix: [],
+        context: [],
+        clean: Seen.new(),
+        memo: Vec.filled<DirectSame>(SEEN_PLACES, DirectSame { b: 0, o: 0, a: 0, stamp: 0 }),
+        stamp: 0,
+        visits: 0,
+        steps: 0,
+        near: 0,
+        far: 0,
+        up1: 0,
+        up2: 0,
+    }
+}
+
+// `a` is `b` with its variables renumbered; `o` binders are above both. Parts
+// that are the same or variables take no call.
+@inline(always)
+fn RecDirect.eq_rec(mut r: RecDirect, env: Env, a: u32, b: u32, o: u64, fuel: u32) -> bool {
+    let y = env.base_exprs[expr_index(b.to_u64())]
+    if a == b && loaded_range(y).to_u64() <= o + r.near { return true }
+    if y.tag == EXPR_BVAR {
+        let x = env.base_exprs[expr_index(a.to_u64())]
+        return x.tag == EXPR_BVAR && x.a.to_u64() == r.renumbered(y.a.to_u64(), o)
+    }
+    r.eq_node(env, a, b, o, fuel)
+}
+
+// The same if `b` is no variable. One part is compared here and the others by a call. If anything
+// differs, the whole comparison is over, so a pair may be kept as the same before it is known to be.
+@overflow(wrap)
+@inline(never)
+fn RecDirect.eq_node(mut r: RecDirect, env: Env, first_a: u32, first_b: u32, above: u64, fuel_left: u32) -> bool {
+    let a = first_a
+    let b = first_b
+    let o = above
+    let fuel = fuel_left
+    let x = env.base_exprs[expr_index(a.to_u64())]
+    let y = env.base_exprs[expr_index(b.to_u64())]
+    loop {
+        if x.tag != y.tag { return false }
+        if y.tag == EXPR_SORT { return r.ls.level_struct_eq(env, x.a, y.a) }
+        if y.tag == EXPR_CONST { return x.a == y.a && x.c == y.c && r.eq_levels(env, x.b, y.b, y.c) }
+        if r.is_copy(env, x, y, o) { return true }
+        r.visits += 1
+        r.steps += 1
+        if fuel == 0 || r.steps > DIRECT_STEPS { return false }
+        if r.visits >= DIRECT_MEMO && r.seen(a, b, o) { return true }
+        fuel -= 1
+        if y.tag == EXPR_APP {
+            if !r.eq_rec(env, x.b, y.b, o, fuel) { return false }
+            a = x.a
+            b = y.a
+        } else if y.tag == EXPR_LAM || y.tag == EXPR_FORALL {
+            if !r.eq_rec(env, x.b, y.b, o, fuel) { return false }
+            a = x.c
+            b = y.c
+            o += 1
+        } else if y.tag == EXPR_LET {
+            if !r.eq_rec(env, x.b, y.b, o, fuel) || !r.eq_rec(env, x.c, y.c, o, fuel) { return false }
+            a = x.d
+            b = y.d
+            o += 1
+        } else if y.tag == EXPR_PROJ {
+            if x.a != y.a || x.b != y.b { return false }
+            a = x.c
+            b = y.c
+        } else {
+            return false
+        }
+        // As in eq_rec.
+        y = env.base_exprs[expr_index(b.to_u64())]
+        if a == b && loaded_range(y).to_u64() <= o + r.near { return true }
+        x = env.base_exprs[expr_index(a.to_u64())]
+        if y.tag == EXPR_BVAR { return x.tag == EXPR_BVAR && x.a.to_u64() == r.renumbered(y.a.to_u64(), o) }
+    }
+}
+
+// Whether two nodes with the same kind are the same by what the loader has found out: both are copies of one
+// expression, which then differ in their variables only, and the variables of `x` are those of `y` renumbered.
+// Copies have their variables in the same order, and renumbering keeps the order if `up2` is not less than `up1`.
+// So the sets are enough. One that is pushed above 61 is lost here, and then `x` has more than are left.
+// False says nothing. A `let` has something else in field d.
+@overflow(wrap)
+@inline(always)
+fn RecDirect.is_copy(r: RecDirect, env: Env, x: ExprNode, y: ExprNode, o: u64) -> bool {
+    if x.d != y.d || !env.indexed || y.tag == EXPR_LET || ((x.info | y.info) & FV_OVER) != 0 { return false }
+    if y.info == 0 { return x.info == 0 }
+    if r.up1 > r.up2 || r.up2 > 61 || r.near > r.far { return false }
+    let near = if o + r.near < 62 { o + r.near } else { 62 }
+    let far = if o + r.far < 62 { o + r.far } else { 62 }
+    let low = y.info & ((1 << near) - 1)
+    let high = y.info >> far << far
+    x.info == (low | ((y.info ^ low ^ high) << r.up1) | (high << r.up2))
+}
+
+// The variable that `i` is in `a`.
+@overflow(wrap)
+@inline(always)
+fn RecDirect.renumbered(r: RecDirect, i: u64, o: u64) -> u64 {
+    i + (if i < o + r.near { 0 } else if i < o + r.far { r.up1 } else { r.up2 })
+}
+
+fn RecDirect.eq_levels(mut r: RecDirect, env: Env, a: u32, b: u32, n: u32) -> bool {
+    for i in 0..n {
+        if !r.ls.level_struct_eq(env, env.base_us_pool[(a + i).to_u64()], env.base_us_pool[(b + i).to_u64()]) { return false }
+    }
+    true
+}
+
+// Whether this pair was there before in this comparison. Now it was. For one with many nodes.
+@overflow(wrap)
+@inline(never)
+fn RecDirect.seen(mut r: RecDirect, a: u32, b: u32, o: u64) -> bool {
+    if r.visits == DIRECT_MEMO { r.next_stamp() }
+    // No more binders than DIRECT_FUEL are passed.
+    let place = (expr_index(b.to_u64()) + o * 517) & (SEEN_PLACES - 1)
+    let c = r.memo[place]
+    if c.b == b && c.a == a && c.o == o.to_u32() && c.stamp == r.stamp { return true }
+    r.memo[place] = DirectSame { b, o: o.to_u32(), a, stamp: r.stamp }
+    false
+}
+
+// Forgets what was compared.
+@inline(never)
+fn RecDirect.next_stamp(mut r: RecDirect) {
+    if r.stamp == 4_294_967_295 {
+        for i in 0..r.memo.len() {
+            r.memo[i].stamp = 0
+        }
+        r.stamp = 0
+    }
+    r.stamp += 1
+}
+
+fn RecDirect.eq(mut r: RecDirect, env: Env, a: u32, b: u32) -> bool {
+    r.visits = 0
+    r.eq_rec(env, a, b, 0, DIRECT_FUEL)
+}
+
+// The binder type `a` of a recursor is `b`, or `b` without its annotations.
+fn RecDirect.eq_binder(mut r: RecDirect, env: Env, a: u32, b: u32) -> bool needs { Pages } {
+    let plain = direct_unannotated(mut r.window, env, b)
+    r.eq(env, a, plain) || (plain != b && r.eq(env, a, b))
+}
+
+fn RecDirect.renumber(mut r: RecDirect, near: u64, far: u64, up1: u64, up2: u64) {
+    r.near = near
+    r.far = far
+    r.up1 = up1
+    r.up2 = up2
+}
+
+fn RecDirect.type_index(r: RecDirect, name: u32) -> u32 {
+    for i in 0..r.types.len() {
+        if r.types[i].name == name { return i.to_u32() }
+    }
+    NONE_U32
+}
+
+// False only if `e` has no occurrence of a type of this block.
+@inline(always)
+fn RecDirect.mentions(mut r: RecDirect, env: Env, e: u32, fuel: u32) -> bool {
+    let n = env.base_exprs[expr_index(e.to_u64())]
+    if n.tag == EXPR_CONST { return r.type_index(n.a) != NONE_U32 }
+    if n.tag != EXPR_APP && n.tag != EXPR_LAM && n.tag != EXPR_FORALL && n.tag != EXPR_LET && n.tag != EXPR_PROJ {
+        return false
+    }
+    r.clean.get(e) == 0 && r.mentions_new(env, e, n, fuel)
+}
+
+// The same for the node `node` of `e`, which has parts and is not in `clean`. One part is walked here.
+@overflow(wrap)
+@inline(never)
+fn RecDirect.mentions_new(mut r: RecDirect, env: Env, e: u32, node: ExprNode, fuel_left: u32) -> bool {
+    let n = node
+    let fuel = fuel_left
+    loop {
+        r.steps += 1
+        if fuel == 0 || r.steps > DIRECT_STEPS { return true }
+        fuel -= 1
+        let next = n.c
+        if n.tag == EXPR_APP {
+            if r.mentions(env, n.b, fuel) { return true }
+            next = n.a
+        } else if n.tag == EXPR_LET {
+            if r.mentions(env, n.b, fuel) || r.mentions(env, n.c, fuel) { return true }
+            next = n.d
+        } else if n.tag == EXPR_PROJ {
+            if r.type_index(n.a) != NONE_U32 { return true }
+        } else {
+            if r.mentions(env, n.b, fuel) { return true }
+        }
+        // As in RecDirect.mentions.
+        n = env.base_exprs[expr_index(next.to_u64())]
+        if n.tag == EXPR_CONST {
+            if r.type_index(n.a) != NONE_U32 { return true }
+            break
+        }
+        if n.tag != EXPR_APP && n.tag != EXPR_LAM && n.tag != EXPR_FORALL && n.tag != EXPR_LET && n.tag != EXPR_PROJ { break }
+        if r.clean.get(next) != 0 { break }
+    }
+    r.clean.put(e, 1)
+    false
+}
+
+fn direct_all_is(env: Env, off: u32, len: u32, types: Vec<DirectType>) -> bool {
+    let s = off.to_u64()
+    let n = types.len()
+    if len.to_u64() != n || s + n > env.decl_names_pool.len() { return false }
+    for i in 0..n {
+        if env.decl_names_pool[s + i] != types[i].name { return false }
+    }
+    true
+}
+
+// Reads the types of the block. All must have the same parameters and sort.
+fn RecDirect.read_types(mut r: RecDirect, env: Env, start: u64, num_types: u64, lparams: [u32]) -> bool needs { Pages } {
+    let first = env.decls[start]
+    let np = env.ind_infos[first.aux_idx.to_u64()].num_params
+    for t in 0..num_types {
+        let d = r.window.decl(env, (start + t).to_u32())
+        let info = env.ind_infos[d.aux_idx.to_u64()]
+        if info.num_params != np || info.num_nested != 0 || d.block_order != first.block_order || !ind_u32_slices_eq(decl_lparams_view(env, d), lparams) {
+            return false
+        }
+        let cur = d.type_expr
+        for p in 0..np.to_u64() {
+            let n = env.base_exprs[expr_index(cur.to_u64())]
+            if n.tag != EXPR_FORALL { return false }
+            if t == 0 {
+                r.params.push(n.b)
+            } else if !r.eq(env, n.b, r.params[p]) {
+                return false
+            }
+            cur = n.c
+        }
+        let indices = cur
+        for i in 0..info.num_indices {
+            let n = env.base_exprs[expr_index(cur.to_u64())]
+            if n.tag != EXPR_FORALL { return false }
+            cur = n.c
+        }
+        let sort = env.base_exprs[expr_index(cur.to_u64())]
+        if sort.tag != EXPR_SORT { return false }
+        if t > 0 && !r.ls.level_struct_eq(env, sort.a, r.types[0].level) { return false }
+        r.types.push(DirectType {
+            name: d.name,
+            rec_name: NONE_U32,
+            num_indices: info.num_indices.to_u64(),
+            indices,
+            level: sort.a,
+            ctors: 0,
+            num_ctors: info.ctors_len.to_u64(),
+        })
+    }
+    for t in 0..num_types {
+        let info = env.ind_infos[env.decls[start + t].aux_idx.to_u64()]
+        if !direct_all_is(env, info.all_off, info.all_len, r.types) { return false }
+    }
+    true
+}
+
+// A field that mentions the block must have the form
+// `forall ys, I params indices` for one of its types.
+fn RecDirect.read_field(mut r: RecDirect, env: Env, ty: u32, before: u64, lparams: [u32]) -> bool {
+    if !r.mentions(env, ty, DIRECT_FUEL) {
+        r.fields.push(DirectField { ty, target: NONE_U32, arity: 0, result: ty })
+        return true
+    }
+    let cur = ty
+    let arity = 0u64
+    let n = env.base_exprs[expr_index(cur.to_u64())]
+    while n.tag == EXPR_FORALL {
+        arity += 1
+        if arity >= MAX_POS_DEPTH.to_u64() { return false }
+        cur = n.c
+        n = env.base_exprs[expr_index(cur.to_u64())]
+    }
+    let result = cur
+    let argc = 0u64
+    while n.tag == EXPR_APP {
+        argc += 1
+        cur = n.a
+        n = env.base_exprs[expr_index(cur.to_u64())]
+    }
+    if n.tag != EXPR_CONST { return false }
+    let target = r.type_index(n.a)
+    if target == NONE_U32 || !direct_is_const(env, cur, n.a, lparams) { return false }
+    let np = r.params.len()
+    let ni = r.types[target.to_u64()].num_indices
+    if argc != np + ni { return false }
+    cur = result
+    for i in 0..ni {
+        cur = env.base_exprs[expr_index(cur.to_u64())].a
+    }
+    if direct_strip_vars(env, cur, np, before + arity) == NONE_U32 { return false }
+    r.fields.push(DirectField { ty, target, arity, result })
+    true
+}
+
+fn RecDirect.read_ctors(mut r: RecDirect, env: Env, start: u64, lparams: [u32]) -> bool needs { Pages } {
+    let np = r.params.len()
+    let t = 0u64
+    while t < r.types.len() {
+        let ty = r.types[t]
+        r.types[t].ctors = r.ctors.len()
+        let off = env.ind_infos[env.decls[start + t].aux_idx.to_u64()].ctors_off.to_u64()
+        if off + ty.num_ctors > env.decl_names_pool.len() { return false }
+        for i in 0..ty.num_ctors {
+            if r.ctors.len() >= MAX_EXP_CTORS { return false }
+            let name = env.decl_names_pool[off + i]
+            let id = env.find_decl_id(name)
+            if id == NONE_U32 { return false }
+            let d = r.window.decl(env, id)
+            if d.kind != DECL_CTOR || !ind_u32_slices_eq(decl_lparams_view(env, d), lparams) { return false }
+            let info = env.ctor_infos[d.aux_idx.to_u64()]
+            if info.induct != ty.name || info.cidx.to_u64() != i || info.num_params.to_u64() != np { return false }
+            let cur = d.type_expr
+            let fields = r.fields.len()
+            for b in 0..np + info.num_fields.to_u64() {
+                let n = env.base_exprs[expr_index(cur.to_u64())]
+                if n.tag != EXPR_FORALL { return false }
+                if b >= np && !r.read_field(env, n.b, b - np, lparams) { return false }
+                cur = n.c
+            }
+            let result = cur
+            let argc = 0u64
+            while env.base_exprs[expr_index(cur.to_u64())].tag == EXPR_APP {
+                argc += 1
+                cur = env.base_exprs[expr_index(cur.to_u64())].a
+            }
+            if argc != np + ty.num_indices || !direct_is_const(env, cur, ty.name, lparams) { return false }
+            r.ctors.push(DirectCtor {
+                name,
+                owner: t,
+                fields,
+                num_fields: info.num_fields.to_u64(),
+                result,
+            })
+        }
+        t += 1
+    }
+    true
+}
+
+// Whether recursors of the block may eliminate into any universe, or NONE_U32.
+fn RecDirect.large_elim(mut r: RecDirect, env: Env, explicit: bool, info: IndInfo) -> u32 needs { Pages } {
+    if explicit { return if info.has_large_elim { 1 } else { 0 } }
+    if r.ls.is_nonzero(env, r.types[0].level) { return 1 }
+    if r.types.len() > 1 || r.ctors.len() > 1 { return 0 }
+    if r.ctors.len() == 0 { return 1 }
+    // Every field is a proof or an index of the constructor's result.
+    let c = r.ctors[0]
+    r.context.clear()
+    let i = 0u64
+    while i < r.params.len() {
+        r.context.push(r.params[i])
+        i += 1
+    }
+    for j in 0..c.num_fields {
+        let ty = r.fields[c.fields + j].ty
+        let fuel = DIRECT_SORT_FUEL
+        let l = direct_sort(mut r.window, mut r.ls, env, ty, mut r.context, mut fuel)
+        if l == NONE_U32 { return NONE_U32 }
+        if !r.ls.is_zero(env, l) {
+            let e = c.result
+            let k = r.types[0].num_indices
+            while k > 0 && !direct_is_var(env, env.base_exprs[expr_index(e.to_u64())].b, c.num_fields - 1 - j) {
+                e = env.base_exprs[expr_index(e.to_u64())].a
+                k -= 1
+            }
+            if k == 0 { return 0 }
+        }
+        r.context.push(ty)
+    }
+    1
+}
+
+// `forall indices, sort` of the type `t`, with `up` more variables between the
+// parameters and the indices. Returns what follows the indices, or NONE_U32.
+fn RecDirect.strip_indices(mut r: RecDirect, env: Env, e: u32, t: u64, up: u64) -> u32 needs { Pages } {
+    let cur = e
+    let src = r.types[t].indices
+    let i = 0u64
+    while i < r.types[t].num_indices {
+        let x = env.base_exprs[expr_index(cur.to_u64())]
+        let y = env.base_exprs[expr_index(src.to_u64())]
+        if x.tag != EXPR_FORALL { return NONE_U32 }
+        r.renumber(i, i, 0, up)
+        if !r.eq_binder(env, x.b, y.b) { return NONE_U32 }
+        cur = x.c
+        src = y.c
+        i += 1
+    }
+    cur
+}
+
+// `I params indices`, where the indices are the innermost variables and `up`
+// others are between them and the parameters.
+fn RecDirect.is_major(r: RecDirect, env: Env, e: u32, t: u64, up: u64, lparams: [u32]) -> bool {
+    let ty = r.types[t]
+    let f = direct_strip_vars(env, e, ty.num_indices, 0)
+    if f == NONE_U32 { return false }
+    let head = direct_strip_vars(env, f, r.params.len(), ty.num_indices + up)
+    head != NONE_U32 && direct_is_const(env, head, ty.name, lparams)
+}
+
+// The motive for the type `m`: `forall indices (t : I params indices), sort`.
+fn RecDirect.is_motive(mut r: RecDirect, env: Env, e: u32, m: u64, lparams: [u32], elim: u32) -> bool needs { Pages } {
+    let cur = r.strip_indices(env, e, m, m)
+    if cur == NONE_U32 { return false }
+    let n = env.base_exprs[expr_index(cur.to_u64())]
+    if n.tag != EXPR_FORALL || !r.is_major(env, n.b, m, m, lparams) { return false }
+    let s = env.base_exprs[expr_index(n.c.to_u64())]
+    if s.tag != EXPR_SORT { return false }
+    let l = env.base_levels[s.a.to_u64()]
+    if elim == NONE_U32 { l.tag == LVL_ZERO } else { l.tag == LVL_PARAM && l.a == elim }
+}
+
+// The last `n` arguments of `a` are those of `b`, renumbered. Returns what
+// they are applied to in `a`, or NONE_U32.
+fn RecDirect.strip_args(mut r: RecDirect, env: Env, a: u32, b: u32, n: u64) -> u32 {
+    let cur = a
+    let src = b
+    for i in 0..n {
+        let x = env.base_exprs[expr_index(cur.to_u64())]
+        let y = env.base_exprs[expr_index(src.to_u64())]
+        if x.tag != EXPR_APP || !r.eq(env, x.b, y.b) { return NONE_U32 }
+        cur = x.a
+        src = y.a
+    }
+    cur
+}
+
+// For the field `j` of a constructor, `binder ys, F indices (field ys)`, where
+// `ys` and `indices` are those of the field's type. `up` variables are between
+// the field and `ys`, itself included, and `mid` between the parameters and
+// the fields. Returns F, below `ys`, or NONE_U32.
+fn RecDirect.strip_hypothesis(mut r: RecDirect, env: Env, e: u32, f: DirectField, j: u64, up: u64, mid: u64, binder: u8) -> u32 needs { Pages } {
+    let cur = e
+    let src = f.ty
+    for y in 0..f.arity {
+        let a = env.base_exprs[expr_index(cur.to_u64())]
+        let b = env.base_exprs[expr_index(src.to_u64())]
+        if a.tag != binder { return NONE_U32 }
+        r.renumber(y, y + j, up, up + mid)
+        if !r.eq_binder(env, a.b, b.b) { return NONE_U32 }
+        cur = a.c
+        src = b.c
+    }
+    let n = env.base_exprs[expr_index(cur.to_u64())]
+    if n.tag != EXPR_APP { return NONE_U32 }
+    let field = direct_strip_vars(env, n.b, f.arity, 0)
+    if field == NONE_U32 || !direct_is_var(env, field, f.arity + up - 1) { return NONE_U32 }
+    r.renumber(f.arity, f.arity + j, up, up + mid)
+    r.strip_args(env, n.a, f.result, r.types[f.target.to_u64()].num_indices)
+}
+
+// The minor premise of constructor `k`, below the earlier ones:
+// `forall fields hypotheses, motive indices (ctor params fields)`.
+fn RecDirect.is_minor(mut r: RecDirect, env: Env, e: u32, k: u64, lparams: [u32]) -> bool needs { Pages } {
+    let c = r.ctors[k]
+    let mid = r.types.len() + k
+    let cur = e
+    for j in 0..c.num_fields {
+        let n = env.base_exprs[expr_index(cur.to_u64())]
+        if n.tag != EXPR_FORALL { return false }
+        r.renumber(j, j, 0, mid)
+        if !r.eq_binder(env, n.b, r.fields[c.fields + j].ty) { return false }
+        cur = n.c
+    }
+    let hyps = 0u64
+    for j in 0..c.num_fields {
+        let f = r.fields[c.fields + j]
+        if f.target != NONE_U32 {
+            let n = env.base_exprs[expr_index(cur.to_u64())]
+            if n.tag != EXPR_FORALL { return false }
+            let up = c.num_fields - j + hyps
+            let motive = r.strip_hypothesis(env, n.b, f, j, up, mid, EXPR_FORALL)
+            let below = f.arity + hyps + c.num_fields + mid
+            if motive == NONE_U32 || !direct_is_var(env, motive, below - 1 - f.target.to_u64()) { return false }
+            cur = n.c
+            hyps += 1
+        }
+    }
+    let n = env.base_exprs[expr_index(cur.to_u64())]
+    if n.tag != EXPR_APP { return false }
+    let g = direct_strip_vars(env, n.b, c.num_fields, hyps)
+    if g == NONE_U32 { return false }
+    let head = direct_strip_vars(env, g, r.params.len(), hyps + c.num_fields + mid)
+    if head == NONE_U32 || !direct_is_const(env, head, c.name, lparams) { return false }
+    r.renumber(0, c.num_fields, hyps, hyps + mid)
+    let motive = r.strip_args(env, n.a, c.result, r.types[c.owner].num_indices)
+    motive != NONE_U32 && direct_is_var(env, motive, hyps + c.num_fields + mid - 1 - c.owner)
+}
+
+// The type of the recursor for the type `t`. The first one read supplies the
+// binder types that all recursors and rules of the block share.
+fn RecDirect.is_rec_type(mut r: RecDirect, env: Env, e: u32, t: u64, lparams: [u32], elim: u32) -> bool needs { Pages } {
+    let np = r.params.len()
+    let nt = r.types.len()
+    let nc = r.ctors.len()
+    let first = r.prefix.len() == 0
+    let cur = e
+    for i in 0..np + nt + nc {
+        let n = env.base_exprs[expr_index(cur.to_u64())]
+        if n.tag != EXPR_FORALL { return false }
+        if !first {
+            if !r.in_prefix(env, n.b, i) { return false }
+        } else {
+            let ok = if i < np {
+                r.renumber(0, 0, 0, 0)
+                r.eq_binder(env, n.b, r.params[i])
+            } else if i < np + nt {
+                r.is_motive(env, n.b, i - np, lparams, elim)
+            } else {
+                r.is_minor(env, n.b, i - np - nt, lparams)
+            }
+            if !ok { return false }
+            r.prefix.push(n.b)
+        }
+        cur = n.c
+    }
+    cur = r.strip_indices(env, cur, t, nt + nc)
+    if cur == NONE_U32 { return false }
+    let n = env.base_exprs[expr_index(cur.to_u64())]
+    if n.tag != EXPR_FORALL || !r.is_major(env, n.b, t, nt + nc, lparams) { return false }
+    let ni = r.types[t].num_indices
+    let motive = direct_strip_vars(env, n.c, ni + 1, 0)
+    motive != NONE_U32 && direct_is_var(env, motive, ni + nt + nc - t)
+}
+
+fn RecDirect.in_prefix(mut r: RecDirect, env: Env, e: u32, i: u64) -> bool {
+    if e == r.prefix[i] { return true }
+    r.renumber(0, 0, 0, 0)
+    r.eq(env, e, r.prefix[i])
+}
+
+// The rule for constructor `k`:
+// `fun params motives minors fields => minor fields hypotheses`, where each
+// hypothesis is `fun ys => I.rec params motives minors indices (field ys)`.
+fn RecDirect.is_rule(mut r: RecDirect, env: Env, e: u32, k: u64, rec_lparams: [u32]) -> bool needs { Pages } {
+    let c = r.ctors[k]
+    let np = r.params.len()
+    let mid = r.types.len() + r.ctors.len()
+    let cur = e
+    for i in 0..np + mid + c.num_fields {
+        let n = env.base_exprs[expr_index(cur.to_u64())]
+        if n.tag != EXPR_LAM { return false }
+        if i < np + mid {
+            if !r.in_prefix(env, n.b, i) { return false }
+        } else {
+            let j = i - np - mid
+            r.renumber(j, j, 0, mid)
+            if !r.eq_binder(env, n.b, r.fields[c.fields + j].ty) { return false }
+        }
+        cur = n.c
+    }
+    let j = c.num_fields
+    while j > 0 {
+        j -= 1
+        let f = r.fields[c.fields + j]
+        if f.target != NONE_U32 {
+            let n = env.base_exprs[expr_index(cur.to_u64())]
+            if n.tag != EXPR_APP { return false }
+            let g = r.strip_hypothesis(env, n.b, f, j, c.num_fields - j, mid, EXPR_LAM)
+            if g == NONE_U32 { return false }
+            let head = direct_strip_vars(env, g, np + mid, f.arity + c.num_fields)
+            if head == NONE_U32 || !direct_is_const(env, head, r.types[f.target.to_u64()].rec_name, rec_lparams) {
+                return false
+            }
+            cur = n.a
+        }
+    }
+    let minor = direct_strip_vars(env, cur, c.num_fields, 0)
+    minor != NONE_U32 && direct_is_var(env, minor, c.num_fields + r.ctors.len() - 1 - k)
+}
+
+// True if `validate_ind_block` accepts the block. False says nothing.
+fn RecDirect.accepts(mut r: RecDirect, mut w: Window, env: Env, bstart: u32, bend: u32) -> bool needs { Pages } {
+    if !w.on { return r.accepts_in(env, bstart, bend) }
+    std.mem.swap(mut r.window, mut w)
+    let ok = r.accepts_in(env, bstart, bend)
+    std.mem.swap(mut r.window, mut w)
+    ok
+}
+
+fn RecDirect.accepts_in(mut r: RecDirect, env: Env, bstart: u32, bend: u32) -> bool needs { Pages } {
+    let start = bstart.to_u64()
+    let end = bend.to_u64()
+    r.types.clear()
+    r.ctors.clear()
+    r.fields.clear()
+    r.params.clear()
+    r.prefix.clear()
+    r.clean.reset()
+    r.steps = 0
+    r.renumber(0, 0, 0, 0)
+    // Types come first, then constructors, then recursors.
+    let nt = 0u64
+    while start + nt < end && env.decls[start + nt].kind == DECL_IND { nt += 1 }
+    let recs = start + nt
+    while recs < end && env.decls[recs].kind == DECL_CTOR { recs += 1 }
+    if nt == 0 || end - recs != nt { return false }
+
+    let lparams = decl_lparams_view(env, env.decls[start])
+    let info = env.ind_infos[env.decls[start].aux_idx.to_u64()]
+    if !r.read_types(env, start, nt, lparams) || !r.read_ctors(env, start, lparams) {
+        return false
+    }
+
+    let explicit = env.format_version == "3.2.0"
+    let large = r.large_elim(env, explicit, info)
+    if large == NONE_U32 { return false }
+    let is_k = if explicit { info.is_k } else {
+        nt == 1 && r.ctors.len() == 1 && r.ctors[0].num_fields == 0
+            && r.ls.is_zero(env, r.types[0].level)
+    }
+    // The elimination universe comes before the parameters of the block.
+    let rec_lparams = decl_lparams_view(env, env.decls[recs])
+    let elim = NONE_U32
+    if large == 1 {
+        if rec_lparams.len() != lparams.len() + 1 { return false }
+        elim = rec_lparams[0]
+        if ind_u32_slice_contains(lparams, elim) || !ind_u32_slices_eq(rec_lparams[1..rec_lparams.len()], lparams) {
+            return false
+        }
+    } else if !ind_u32_slices_eq(rec_lparams, lparams) {
+        return false
+    }
+
+    for i in recs..end {
+        let d = r.window.decl(env, i.to_u32())
+        if d.kind != DECL_REC || !ind_u32_slices_eq(decl_lparams_view(env, d), rec_lparams) { return false }
+        let name = env.names[d.name.to_u64()]
+        if !name.is_str() || env.name_strs[name.str_idx()] != "rec" { return false }
+        let t = r.type_index(name.pre)
+        if t == NONE_U32 { return false }
+        let ty = r.types[t.to_u64()]
+        let ri = env.rec_infos[d.aux_idx.to_u64()]
+        if ty.rec_name != NONE_U32 || ri.num_params.to_u64() != r.params.len() || ri.num_indices.to_u64() != ty.num_indices
+            || ri.num_motives.to_u64() != nt || ri.num_minors.to_u64() != r.ctors.len() || ri.k != is_k
+            || !direct_all_is(env, ri.all_off, ri.all_len, r.types)
+            || loaded_range(env.base_exprs[expr_index(d.type_expr.to_u64())]) != 0
+            || !r.is_rec_type(env, d.type_expr, t.to_u64(), lparams, elim) {
+            return false
+        }
+        r.types[t.to_u64()].rec_name = d.name
+    }
+
+    for i in recs..end {
+        let d = env.decls[i]
+        let ty = r.types[r.type_index(env.names[d.name.to_u64()].pre).to_u64()]
+        let ri = env.rec_infos[d.aux_idx.to_u64()]
+        // Small eliminators have no computation rules in format 3.2.
+        let rules = if explicit && large == 0 { 0 } else { ty.num_ctors }
+        if ri.rules_len.to_u64() != rules || ri.rules_off.to_u64() + rules > env.rec_rules.len() { return false }
+        for k in 0..rules {
+            let rule = r.window.rule(env, ri.rules_off + k.to_u32())
+            let c = r.ctors[ty.ctors + k]
+            if rule.ctor != c.name || rule.nfields.to_u64() != c.num_fields
+                || loaded_range(env.base_exprs[expr_index(rule.rhs.to_u64())]) != 0
+                || !r.is_rule(env, rule.rhs, ty.ctors + k, rec_lparams) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn validate_recursors(env: Env) needs { Pages } fails { KernelError } {
+    let tc = TypeChecker.new(env)
+    tc.window = Window.new(env)
+    let direct = RecDirect.new(env)
+    let nb = env.ind_block_starts.len()
+    for bi in 0..nb {
+        let bs = env.ind_block_starts[bi]
+        let be = env.ind_block_ends[bi]
+        if !direct.accepts(mut tc.window, env, bs, be) {
+            validate_ind_block(mut tc, env, bs, be)?
+        }
+    }
+    let total_decls = env.decls.len()
+    for i in 0..total_decls {
+        if env.decls[i].kind != DECL_REC && is_reserved_rec_name(env, env.decls[i].name) {
+            let name = env.name_to_str(env.decls[i].name)
+            fail KernelError.make("InvalidRecursor", "$name: declaration uses a reserved recursor name")
+        }
+    }
+}

@@ -1,0 +1,231 @@
+namespace leaner
+
+// What is needed of the C library: settings of malloc, huge pages, the addresses of tables, a
+// copy to one, and an end without giving back the memory.
+shareable extern service Pages {
+    @target(os: "linux")
+    fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
+    fn malloc_trim(keep: u64) -> i32 = "malloc_trim"
+    // Asks Linux for huge pages under the big tables. They are filled in a random order, so
+    // with small pages most of the time goes into page faults and address translation. It is
+    // only a hint about speed: whatever the range, it changes neither what the memory holds
+    // nor who may use it, and a refusal is ignored.
+    fn madvise(from: u64, len: u64, advice: i32) -> i32 = "madvise"
+    fn exit(status: i32) = "exit"
+    // Finding nothing in a table gives its address.
+    fn at_u32(table: [u32], nothing: [u8]) -> u64 = "memmem"
+    fn at_u64(table: [u64], nothing: [u8]) -> u64 = "memmem"
+    fn at_expr(table: [ExprNode], nothing: [u8]) -> u64 = "memmem"
+    fn at_node(table: [VNode], nothing: [u8]) -> u64 = "memmem"
+    fn at_atom(table: [AtomEnt], nothing: [u8]) -> u64 = "memmem"
+    fn at_read(table: [ReadEnt], nothing: [u8]) -> u64 = "memmem"
+    // Not a hint: this writes. Only publish in regions.blood uses it.
+    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+const MADV_HUGEPAGE: i32 = 14
+const HUGE_MIN: u64 = 4_194_304 // smaller tables gain little
+const M_TRIM_THRESHOLD: i32 = -1
+const M_TOP_PAD: i32 = -2
+const M_MMAP_THRESHOLD: i32 = -3
+
+// Has malloc take all tables that are large enough for huge pages from fresh mappings.
+// Blood's runtime moves the limit to 32 MiB. Below it, a worker's tables would come from
+// its own heap, where calloc writes the zeros: that uses all of the memory, and before
+// anything was asked for it. For the rest, the heaps of several workers grow by 1 MiB at
+// a time. With one, calloc would have to write zeros to what the heap has too much.
+//
+// The heap keeps what is freed at its end. If it could not grow once, for instance because it
+// has come to another mapping, but can for a smaller block, glibc 2.43 frees
+// the old end first, which gives the new one back to Linux, and then malloc finds no memory.
+fn set_up_malloc(threads: u64) needs { Pages } {
+    if !std.os.linux() { return }
+    // The runtime sets its limit once, with the first block of 128 KiB. It must not come
+    // after this one.
+    let first = Vec.with_capacity<u64>(32_768)
+    first.push(0)
+    if first.len().black_box() == 0 { return }
+    let _ = Pages.mallopt(M_MMAP_THRESHOLD, 4_194_304)
+    let _ = Pages.mallopt(M_TRIM_THRESHOLD, -1)
+    if threads > 1 { let _ = Pages.mallopt(M_TOP_PAD, 1_048_576) }
+}
+
+// Loading leaves much free memory in the heaps of its workers.
+fn give_back_memory() needs { Pages } {
+    if std.os.linux() { let _ = Pages.malloc_trim(0) }
+}
+
+const HUGE_AUTO: u8 = 0
+const HUGE_ON: u8 = 1
+const HUGE_OFF: u8 = 2
+const NO_LIMIT: u64 = 1 << 48
+const MIN_BLOCKS: u64 = 256 // MiB
+
+// How much memory may still be asked for in huge pages. Under the usual settings Linux
+// makes a huge page when an asked for one is first used and there is no free block for it:
+// it moves other memory out of the way, for milliseconds and often in vain. So no more is
+// asked for than there are free blocks, and the tables that gain most come first. All of it
+// follows from what the system says once, before the first table that is large enough, or once
+// more if load_parallel gives up.
+struct HugePages {
+    mode: u8,
+    known: bool,
+    limit: u64,
+    left: u64,
+    why: str,
+}
+
+fn HugePages.new(mode: u8) -> HugePages {
+    let limit = if mode == HUGE_ON { NO_LIMIT } else { 0 }
+    HugePages { mode, known: mode != HUGE_AUTO, limit, left: limit, why: if mode == HUGE_AUTO { "no large tables" } else { "as told" } }
+}
+
+// `need` is about how many bytes the whole run will use.
+fn HugePages.look(mut g: HugePages, need: u64) needs { std.sys.Fs } {
+    if g.known { return }
+    g.known = true
+    if !std.os.linux() { return }
+    let enabled = system_text("/sys/kernel/mm/transparent_hugepage/enabled")
+    let defrag = system_text("/sys/kernel/mm/transparent_hugepage/defrag")
+    let blocks = free_huge(system_text("/proc/buddyinfo"))
+    let free = mem_free(system_text("/proc/meminfo"))
+    let mib_needed = need / 1_048_576
+    g.limit = huge_limit(enabled, defrag, blocks, free, mib_needed)
+    g.left = g.limit
+    let e = enabled.trim()
+    let d = defrag.trim()
+    g.why = "enabled $e, defrag $d, $blocks of $free MiB free in blocks of 2 MiB, about $mib_needed MiB needed"
+}
+
+fn system_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+// How many bytes to ask for. `blocks`, `free` and `need` are in MiB.
+fn huge_limit(enabled: str, defrag: str, blocks: u64, free: u64, need: u64) -> u64 {
+    // With "always" they come without asking, and asking only makes Linux try harder.
+    if !enabled.contains("[madvise]") { return 0 }
+    // These never make a program wait for a huge page.
+    if defrag.contains("[never]") || defrag.contains("[defer]") { return NO_LIMIT }
+    // What does not fit in free memory takes the blocks apart before anything is reclaimed.
+    let short = if need > free { need - free } else { 0 }
+    // A quarter is for other programs. With little left, it is not worth the trouble.
+    if short + MIN_BLOCKS > blocks { 0 } else { (blocks - short) / 4 * 3 * 1_048_576 }
+}
+
+// The MiB of MemFree in the text of /proc/meminfo.
+fn mem_free(meminfo: str) -> u64 {
+    for line in meminfo.split("\n") {
+        if line.starts_with("MemFree:") && line.ends_with(" kB") {
+            return try { std.num.parse_u64(line[8..line.len() - 3].trim())? / 1024 } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        }
+    }
+    0
+}
+
+// The MiB in free blocks of at least 2 MiB, by the text of /proc/buddyinfo. A line has the
+// numbers of blocks of 4 KiB, 8 KiB and so on in one zone.
+fn free_huge(buddyinfo: str) -> u64 {
+    let sum = 0u64
+    for line in buddyinfo.split("\n") {
+        let order = 0u64
+        let place = 0u64
+        for word in line.split(" ") {
+            if word.is_empty() { continue }
+            if place >= 4 {
+                let n = try { std.num.parse_u64(word)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                if order >= 9 && order < 20 && n < 4_294_967_296 { sum += n << (order - 8) }
+                order += 1
+            }
+            place += 1
+        }
+    }
+    sum
+}
+
+// Asks for as much of the range as `left` allows, from its start.
+fn huge_range(mut left: u64, at: u64, bytes: u64) needs { Pages } {
+    let len = if bytes < left { bytes } else { left }
+    if !std.os.linux() || at == 0 || len < HUGE_MIN { return }
+    let from = (at + 4095) & ~4095
+    let to = (at + len) & ~4095
+    let _ = Pages.madvise(from, to - from, MADV_HUGEPAGE)
+    left -= len
+}
+
+// For tables that are new. A huge page can only be had where no small one is in use.
+fn Hc.ask_huge(h: Hc) needs { Pages } {
+    let left = h.huge
+    // Entries in a random order. Without huge pages for these, most of the gain is lost.
+    huge_range(mut left, Pages.at_u64(h.tab.view_of(), b""), h.tab.len() * 8)
+    huge_range(mut left, Pages.at_read(h.evals.view_of(), b""), h.evals.len() * std.mem.size_of<ReadEnt>())
+    huge_range(mut left, Pages.at_u64(h.ltab.view_of(), b""), h.ltab.len() * 8)
+    huge_range(mut left, Pages.at_atom(h.atoms.view_of(), b""), h.atoms.len() * std.mem.size_of<AtomEnt>())
+    huge_range(mut left, Pages.at_atom(h.opened.view_of(), b""), h.opened.len() * std.mem.size_of<AtomEnt>())
+    huge_range(mut left, Pages.at_atom(h.eqs.view_of(), b""), h.eqs.len() * std.mem.size_of<AtomEnt>())
+    // Filled from the start.
+    huge_range(mut left, Pages.at_node(h.nodes.view_of(), b""), h.nodes.cap() * std.mem.size_of<VNode>())
+    huge_range(mut left, Pages.at_u32(h.args.view_of(), b""), h.args.len() * 4)
+    huge_range(mut left, Pages.at_u32(h.lpool.view_of(), b""), h.lpool.len() * 4)
+}
+
+fn StreamParser.ask_huge(sp: StreamParser, mut g: HugePages, size: u64) needs { std.sys.Fs, Pages } {
+    if sp.env.base_exprs.len() * 4 < HUGE_MIN { return }
+    g.look(memory_need(size))
+    g.ask_huge_exprs(sp.env.base_exprs)
+    // This is free again once the export is read.
+    let left = g.left
+    huge_range(mut left, Pages.at_u32(sp.sc.copies.view_of(), b""), sp.sc.copies.len() * 4)
+}
+
+const BYTES_PER_EXPR: u64 = 58
+
+// About how much memory it takes to check an export of that many bytes. Measured with 1 to
+// 16 threads: 1.0 to 1.1 GB for Init (0.4 GB), and 10.4 to 12.6 GB for Mathlib (6.7 GB).
+fn memory_need(size: u64) -> u64 {
+    let tables = if size < 2_147_483_648 { size * 2 } else { 4_294_967_296 }
+    size + size / 4 + tables
+}
+
+// Tables that are at least this long have a mapping of their own.
+const SETTLED_MIN: u64 = 262_144
+
+// The expressions stay, and gain less than the tables that the checker makes later.
+fn HugePages.ask_huge_exprs(mut g: HugePages, v: Vec<ExprNode>) needs { Pages } {
+    let some = g.left / 4
+    let before = some
+    huge_range(mut some, Pages.at_expr(v.view_of(), b""), v.len() * std.mem.size_of<ExprNode>())
+    g.left -= before - some
+}
+
+// memory_need if the file is checked in regions, see regions.blood. Measured with 8 and 16
+// threads: 0.3 and 0.5 GB for Init (0.4 GB), 1.3 and 1.6 GB for a part of Mathlib of 3.8 GB.
+fn regions_need(size: u64, threads: u64) -> u64 { size / 7 * 2 + threads * 31_457_280 }
+
+const HUGE_MAPPING: u64 = 33_554_432
+
+// The same for all mappings of this size. This is for tables of atomic numbers, whose
+// address no foreign function may take.
+fn ask_huge_mappings(mut left: u64) needs { std.sys.Fs, Pages } {
+    if !std.os.linux() || left < HUGE_MIN { return }
+    let maps = try { std.sys.Fs.read_text("/proc/self/maps")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return } }
+    for line in maps.split("\n") {
+        // From, to, rights, offset, device, inode, and no name.
+        let .Some((from, i)) = hex_number(line, 0) else { continue }
+        let .Some((to, j)) = hex_number(line, i + 1) else { continue }
+        if to > from && to - from >= HUGE_MAPPING && line[j..].trim() == "rw-p 00000000 00:00 0" { huge_range(mut left, from, to - from) }
+    }
+}
+
+// The number at line[start..] and where it ends.
+fn hex_number(line: str, start: u64) -> Option<(u64, u64)> {
+    let x = 0u64
+    let i = start
+    while i < line.len() && i < start + 16 {
+        let c = line.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { break }
+        x = (x << 4) | d.to_u64()
+        i += 1
+    }
+    if i <= start { .None } else { .Some((x, i)) }
+}

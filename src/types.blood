@@ -1,0 +1,762 @@
+namespace leaner
+
+pub const NONE_U32: u32 = 4_294_967_295
+
+// BinderInfo constants (2 bits)
+pub const BI_DEFAULT: u8 = 0
+pub const BI_IMPLICIT: u8 = 1
+pub const BI_STRICT_IMPLICIT: u8 = 2
+pub const BI_INST_IMPLICIT: u8 = 3
+pub const BI_MASK: u8 = 3
+
+// ExprNode flag bits
+// Of a loaded application, once it is indexed, next to 16 times the number of its
+// arguments: whether its head is a constant, and one that depends on universe parameters.
+pub const FLAG_CONST_HEAD: u8 = 1
+pub const FLAG_PARAM_HEAD: u8 = 2
+pub const FLAG_HAS_FVAR: u8 = 4
+pub const FLAG_HAS_PARAM_UNIV: u8 = 8
+pub const FLAG_NONDEP: u8 = 16
+
+// LevelNode tags
+pub const LVL_ZERO: u8 = 0
+pub const LVL_SUCC: u8 = 1
+pub const LVL_MAX: u8 = 2
+pub const LVL_IMAX: u8 = 3
+pub const LVL_PARAM: u8 = 4
+
+// ExprNode tags
+pub const EXPR_BVAR: u8 = 0
+pub const EXPR_FVAR: u8 = 1
+pub const EXPR_SORT: u8 = 2
+pub const EXPR_CONST: u8 = 3
+pub const EXPR_APP: u8 = 4
+pub const EXPR_LAM: u8 = 5
+pub const EXPR_FORALL: u8 = 6
+pub const EXPR_LET: u8 = 7
+pub const EXPR_LIT_NAT_SMALL: u8 = 8
+pub const EXPR_LIT_NAT_BIG: u8 = 9
+pub const EXPR_LIT_STR: u8 = 10
+pub const EXPR_PROJ: u8 = 11
+pub const EXPR_LIT_BYTES: u8 = 12
+
+// Reducibility hint kinds
+pub const HINT_OPAQUE: u8 = 0
+pub const HINT_ABBREV: u8 = 1
+pub const HINT_REGULAR: u8 = 2
+
+// Definition safety
+pub const SAFETY_SAFE: u8 = 0
+pub const SAFETY_UNSAFE: u8 = 1
+pub const SAFETY_PARTIAL: u8 = 2
+
+// Quotient kinds
+pub const QUOT_TYPE: u8 = 0
+pub const QUOT_CTOR: u8 = 1
+pub const QUOT_LIFT: u8 = 2
+pub const QUOT_IND: u8 = 3
+
+// Name kinds
+pub const NAME_ANON: u8 = 0
+pub const NAME_STR: u8 = 1
+pub const NAME_NUM: u8 = 2
+
+// Declaration kinds
+pub const DECL_AXIOM: u8 = 0
+pub const DECL_DEF: u8 = 1
+pub const DECL_OPAQUE: u8 = 2
+pub const DECL_THM: u8 = 3
+pub const DECL_QUOT: u8 = 4
+pub const DECL_IND: u8 = 5
+pub const DECL_CTOR: u8 = 6
+pub const DECL_REC: u8 = 7
+
+@derive(Copy, std.Eq)
+pub struct NameNode {
+    pub pre: u32,
+    // The last part: 2 * i + 1 for text i in Env.name_strs, 4 * n + 2 for the number n, or
+    // 4 * i for number i in Env.name_nums, where the larger ones are.
+    pub last: u32,
+}
+
+pub const ANON_NAME: NameNode = NameNode { pre: 0, last: NO_LAST }
+const NO_LAST: u32 = 0xfffffffc
+const NAME_SMALL: u64 = 1_073_741_824
+
+@inline(always)
+fn NameNode.str(pre: u32, idx: u32) -> NameNode { NameNode { pre, last: idx * 2 + 1 } }
+
+@inline(always)
+pub fn NameNode.is_str(n: NameNode) -> bool { (n.last & 1) != 0 }
+
+// One of NAME_ANON, NAME_STR and NAME_NUM.
+@inline(always)
+pub fn NameNode.kind(n: NameNode) -> u8 {
+    if n.is_str() { NAME_STR } else if n.last == NO_LAST { NAME_ANON } else { NAME_NUM }
+}
+
+// The same name in a table where the texts and numbers before it take that many more places.
+@inline(always)
+fn NameNode.moved(n: NameNode, strs: u32, nums: u32) -> NameNode {
+    let last = if n.is_str() { n.last + 2 * strs } else if (n.last & 3) == 0 { n.last + 4 * nums } else { n.last }
+    NameNode { pre: n.pre, last }
+}
+
+@inline(always)
+pub fn NameNode.str_idx(n: NameNode) -> u64 { (n.last >> 1).to_u64() }
+
+@repr(C)
+@derive(Copy, std.Eq)
+pub struct LevelNode {
+    pub tag: u8,
+    pub has_param: bool,
+    pub a: u32,
+    pub b: u32,
+    pub hash: u64,
+}
+
+@repr(C)
+@derive(Copy, std.Eq)
+pub struct ExprNode {
+    // Of a loaded expression its free variables, see compute_free_vars in hc.blood.
+    // Of a scratch one its hash. ExprStore.hash_of gives the hash of either.
+    pub info: u64,
+    // One more than the largest free variable, or 0 if there is none. Of a loaded
+    // expression it may also be 0 when `info` has them all: use loaded_range.
+    pub raw_range: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    // Of a loaded application, once it is indexed: one more than the index of the variable
+    // that is its argument, if that is below 62, or else 0.
+    pub arg: u8,
+    pub flags: u8,
+    pub tag: u8,
+    // Of a loaded expression: odd if it has several parents, so that caches may help, and
+    // SHARED_ONCE if it has one.
+    pub shared: u8,
+}
+
+// The id of an expression is its place times ID_STEP, wherever it is kept: in the fields of
+// others, in declarations and in caches. As ExprNode has 32 bytes, its address is that of the
+// first one plus 8 * id, which one x86 operand can say. Only expr_id makes ids, or a sum of
+// some, so all are multiples of ID_STEP. The numbers in the file are places. They become ids
+// in with_ids and finish_exprs, or in regions.blood when an expression is made.
+//
+// The same goes for the values of hc.blood: a VNode has 32 bytes too, and only push_node makes ids.
+const ID_STEP: u32 = 4
+// Ids from this place on would not fit, or be taken for NONE_U32.
+const MAX_EXPRS: u64 = 0x3fffffff
+
+// The place of the expression with that id.
+@inline(always)
+pub fn expr_index(id: u64) -> u64 { id >> 2 }
+
+// The same for the place of a value.
+@inline(always)
+fn node_index(id: u64) -> u64 { id >> 2 }
+
+@inline(always)
+pub fn expr_id(place: u64) -> u32 { (place * ID_STEP.to_u64()).to_u32() }
+
+// The same for a place that is known to be below MAX_EXPRS.
+@overflow(wrap)
+@inline(always)
+fn small_id(place: u64) -> u64 { place * ID_STEP.to_u64() }
+
+// An expression with the numbers of its parts from the file, with their ids.
+@inline(always)
+fn with_ids(e: ExprNode) -> ExprNode {
+    let r = e
+    if e.tag == EXPR_APP {
+        r.a = expr_id(e.a.to_u64())
+        r.b = expr_id(e.b.to_u64())
+    } else if e.tag == EXPR_LAM || e.tag == EXPR_FORALL || e.tag == EXPR_LET {
+        r.b = expr_id(e.b.to_u64())
+        r.c = expr_id(e.c.to_u64())
+        if e.tag == EXPR_LET { r.d = expr_id(e.d.to_u64()) }
+    } else if e.tag == EXPR_PROJ {
+        r.c = expr_id(e.c.to_u64())
+    }
+    r
+}
+
+// The opposite.
+fn without_ids(e: ExprNode) -> ExprNode {
+    let r = e
+    if e.tag == EXPR_APP {
+        r.a = expr_index(e.a.to_u64()).to_u32()
+        r.b = expr_index(e.b.to_u64()).to_u32()
+    } else if e.tag == EXPR_LAM || e.tag == EXPR_FORALL || e.tag == EXPR_LET {
+        r.b = expr_index(e.b.to_u64()).to_u32()
+        r.c = expr_index(e.c.to_u64()).to_u32()
+        if e.tag == EXPR_LET { r.d = expr_index(e.d.to_u64()).to_u32() }
+    } else if e.tag == EXPR_PROJ {
+        r.c = expr_index(e.c.to_u64()).to_u32()
+    }
+    r
+}
+
+// Whether every id in the expression is one: a multiple of ID_STEP, for a place below `n`. The
+// checker relies on the first and checks the second, or has the memory do so. For tests.
+fn ids_fit(e: ExprNode, n: u64) -> bool {
+    let ids = if e.tag == EXPR_APP { [e.a, e.b, e.c, e.d] }
+        else if e.tag == EXPR_LAM || e.tag == EXPR_FORALL { [e.b, e.c, e.d, e.d] }
+        else if e.tag == EXPR_LET { [e.b, e.c, e.d, e.d] }
+        else if e.tag == EXPR_PROJ { [e.c, e.c, e.d, e.d] }
+        else if e.tag == EXPR_BVAR { return e.d == NONE_U32 }
+        else { [e.d, e.d, e.d, e.d] }
+    for id in ids {
+        if id % ID_STEP != 0 || expr_index(id.to_u64()) >= n { return false }
+    }
+    true
+}
+
+// For an expression without a parent. One shift to the right for each that comes up,
+// with the sign, makes it SHARED_ONCE and then SHARED_MANY, which stays.
+const SHARED_NEW: u8 = 0xfc
+const SHARED_ONCE: u8 = 0xfe
+const SHARED_MANY: u8 = 0xff
+
+@inline(always)
+fn ExprNode.is_shared(e: ExprNode) -> bool { (e.shared & 1) != 0 }
+
+// One more than the largest free variable of a loaded expression, or 0 if it is closed.
+// The loader leaves raw_range at 0 for most applications and binders, whose variables
+// are all in `info`. It never does for one that may have a variable above 61.
+@inline(always)
+@overflow(wrap)
+pub fn loaded_range(e: ExprNode) -> u32 {
+    if e.raw_range != 0 { return e.raw_range }
+    (64 - (e.info & 0x3fffffffffffffff).leading_zeros()).to_u32()
+}
+
+@derive(Copy, std.Eq)
+pub struct KnownNames {
+    pub nat: u32,
+    pub nat_zero: u32,
+    pub nat_succ: u32,
+    pub nat_add: u32,
+    pub nat_sub: u32,
+    pub nat_mul: u32,
+    pub nat_pow: u32,
+    pub nat_gcd: u32,
+    pub nat_mod: u32,
+    pub nat_div: u32,
+    pub nat_beq: u32,
+    pub nat_ble: u32,
+    pub nat_land: u32,
+    pub nat_lor: u32,
+    pub nat_xor: u32,
+    pub nat_shift_left: u32,
+    pub nat_shift_right: u32,
+    pub bool_ty: u32,
+    pub bool_true: u32,
+    pub bool_false: u32,
+    pub byte_array: u32,
+    pub array_ty: u32,
+    pub uint8_ty: u32,
+    pub byte_size: u32,
+    pub byte_get: u32,
+    pub array_mk: u32,
+    pub uint8_of_nat: u32,
+    pub string_ty: u32,
+    pub string_of_list: u32,
+    pub char_ty: u32,
+    pub char_of_nat: u32,
+    pub list_ty: u32,
+    pub list_nil: u32,
+    pub list_cons: u32,
+    pub eq_ty: u32,
+    pub quot_ty: u32,
+    pub quot_mk: u32,
+    pub quot_lift: u32,
+    pub quot_ind: u32,
+    // No name after this one is among those that others here are parts of.
+    pub last_root: u32,
+}
+
+pub fn KnownNames.empty() -> KnownNames {
+    KnownNames {
+        nat: NONE_U32,
+        nat_zero: NONE_U32,
+        nat_succ: NONE_U32,
+        nat_add: NONE_U32,
+        nat_sub: NONE_U32,
+        nat_mul: NONE_U32,
+        nat_pow: NONE_U32,
+        nat_gcd: NONE_U32,
+        nat_mod: NONE_U32,
+        nat_div: NONE_U32,
+        nat_beq: NONE_U32,
+        nat_ble: NONE_U32,
+        nat_land: NONE_U32,
+        nat_lor: NONE_U32,
+        nat_xor: NONE_U32,
+        nat_shift_left: NONE_U32,
+        nat_shift_right: NONE_U32,
+        bool_ty: NONE_U32,
+        bool_true: NONE_U32,
+        bool_false: NONE_U32,
+        byte_array: NONE_U32,
+        array_ty: NONE_U32,
+        uint8_ty: NONE_U32,
+        byte_size: NONE_U32,
+        byte_get: NONE_U32,
+        array_mk: NONE_U32,
+        uint8_of_nat: NONE_U32,
+        string_ty: NONE_U32,
+        string_of_list: NONE_U32,
+        char_ty: NONE_U32,
+        char_of_nat: NONE_U32,
+        list_ty: NONE_U32,
+        list_nil: NONE_U32,
+        list_cons: NONE_U32,
+        eq_ty: NONE_U32,
+        quot_ty: NONE_U32,
+        quot_mk: NONE_U32,
+        quot_lift: NONE_U32,
+        quot_ind: NONE_U32,
+        last_root: 0,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct RecRule {
+    pub ctor: u32,
+    pub nfields: u32,
+    pub rhs: u32,
+}
+
+pub struct KernelError {
+    pub kind: str,
+    pub msg: str,
+}
+
+pub fn KernelError.make(kind: str, msg: str) -> KernelError {
+    KernelError { kind: kind.clone(), msg: msg.clone() }
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn hash_mix64(h: u64, x: u64) -> u64 {
+    let k: u64 = h ^ (x.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(h << 6).wrapping_add(h >> 2))
+    k
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn hash_u32_pair(a: u32, b: u32) -> u64 {
+    let v: u64 = (a.to_u64() << 32) | b.to_u64()
+    let z: u64 = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let z2: u64 = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z2 ^ (z2 >> 31)
+}
+
+@inline(always)
+pub fn expr_has_fvar(n: ExprNode) -> bool {
+    (n.flags & FLAG_HAS_FVAR) != 0
+}
+
+@inline(always)
+pub fn expr_has_param_univ(n: ExprNode) -> bool {
+    (n.flags & FLAG_HAS_PARAM_UNIV) != 0
+}
+
+@inline(always)
+pub fn expr_binder_info(n: ExprNode) -> u8 {
+    n.flags & BI_MASK
+}
+
+@inline(always)
+pub fn pack_u64_lo(x: u64) -> u32 {
+    (x & 4_294_967_295).to_u32()
+}
+
+@inline(always)
+pub fn pack_u64_hi(x: u64) -> u32 {
+    (x >> 32).to_u32()
+}
+
+@inline(always)
+pub fn unpack_u64(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn flat_hash_u32(x: u32) -> u64 {
+    let k = x.wrapping_mul(0x9e3779b1)
+    let k2 = (k ^ (k >> 16)).wrapping_mul(0x7feb352d)
+    let k3 = (k2 ^ (k2 >> 15)).wrapping_mul(0x846ca68b)
+    (k3 ^ (k3 >> 16)).to_u64()
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn flat_hash_u64(x: u64) -> u64 {
+    let k = (x ^ (x >> 33)).wrapping_mul(0xff51afd7ed558ccd)
+    let k2 = (k ^ (k >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53)
+    k2 ^ (k2 >> 33)
+}
+
+// What a walk over terms has found out about them, 1, 2 or 3 for each. There is one place for an expression,
+// by its id alone, and the last one there stays. A walk that comes to another again looks at it again, so
+// it has to count its steps: nothing else keeps them from doubling with each level.
+struct Seen {
+    cells: Vec<u64>, // the expression in the upper half, then `stamp` in 30 bits, then what is known
+    stamp: u64,
+}
+
+const SEEN_PLACES: u64 = 4096
+const SEEN_STEPS: u64 = 1_000_000
+
+fn Seen.new() -> Seen { Seen { cells: flat_zero_u64(SEEN_PLACES), stamp: 1 } }
+
+// Forgets everything.
+fn Seen.reset(mut s: Seen) {
+    s.stamp += 1
+    if s.stamp < 1_073_741_824 { return }
+    s.cells = flat_zero_u64(SEEN_PLACES)
+    s.stamp = 1
+}
+
+// What is known of `e`, or 0.
+@inline(always)
+fn Seen.get(s: Seen, e: u32) -> u32 {
+    let x = s.cells[expr_index(e.to_u64()) & (SEEN_PLACES - 1)] ^ ((e.to_u64() << 32) | (s.stamp << 2))
+    if x < 4 { x.to_u32() } else { 0 }
+}
+
+@inline(always)
+fn Seen.put(mut s: Seen, e: u32, what: u32) {
+    s.cells[expr_index(e.to_u64()) & (SEEN_PLACES - 1)] = (e.to_u64() << 32) | (s.stamp << 2) | what.to_u64()
+}
+
+fn flat_zero_u64(cap: u64) -> Vec<u64> { Vec.filled<u64>(cap, 0) }
+
+fn flat_zero_u32(cap: u64) -> Vec<u32> { Vec.filled<u32>(cap, 0) }
+
+// Epoch-stamped open-addressing map u32 -> u32 with O(1) reset.
+pub struct FlatMapU32 {
+    pub slots: Vec<u64>, // (epoch << 32) | key
+    pub vals: Vec<u32>,
+    pub count: u64,
+    pub epoch: u32,
+    pub init_cap: u64,
+    pub max_keep_cap: u64,
+}
+
+pub fn FlatMapU32.new(init_cap: u64, max_keep_cap: u64) -> FlatMapU32 {
+    FlatMapU32 {
+        slots: flat_zero_u64(init_cap),
+        vals: flat_zero_u32(init_cap),
+        count: 0,
+        epoch: 1,
+        init_cap,
+        max_keep_cap,
+    }
+}
+
+pub fn FlatMapU32.reset(mut m: FlatMapU32) {
+    if m.slots.len() > m.max_keep_cap {
+        m.slots = flat_zero_u64(m.init_cap)
+        m.vals = flat_zero_u32(m.init_cap)
+        m.epoch = 1
+    } else if m.epoch == 4_294_967_295 {
+        let cap = m.slots.len()
+        for i in 0..cap {
+            m.slots[i] = 0
+        }
+        m.epoch = 1
+    } else {
+        m.epoch += 1
+    }
+    m.count = 0
+}
+
+fn FlatMapU32.grow(mut m: FlatMapU32) {
+    let cap = m.slots.len()
+    let new_cap = cap * 2
+    let new_mask = new_cap - 1
+    let new_slots = flat_zero_u64(new_cap)
+    let new_vals = flat_zero_u32(new_cap)
+    let epoch = m.epoch
+    let epoch_hi = epoch.to_u64() << 32
+    for i in 0..cap {
+        let entry = m.slots[i]
+        if (entry >> 32).to_u32() == epoch {
+            let k = (entry & 4_294_967_295).to_u32()
+            let idx = flat_hash_u32(k) & new_mask
+            while (new_slots[idx] >> 32).to_u32() == epoch {
+                idx = (idx + 1) & new_mask
+            }
+            new_slots[idx] = epoch_hi | k.to_u64()
+            new_vals[idx] = m.vals[i]
+        }
+    }
+    m.slots = move new_slots
+    m.vals = move new_vals
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn FlatMapU32.lookup(m: FlatMapU32, key: u32) -> Option<u32> {
+    if m.count == 0 {
+        return .None
+    }
+    let mask = m.slots.len() - 1
+    let epoch = m.epoch
+    let target = (epoch.to_u64() << 32) | key.to_u64()
+    let idx = flat_hash_u32(key) & mask
+    loop {
+        let entry = m.slots[idx]
+        if entry == target {
+            return .Some(m.vals[idx])
+        }
+        if (entry >> 32).to_u32() != epoch {
+            return .None
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn FlatMapU32.insert(mut m: FlatMapU32, key: u32, val: u32) {
+    if (m.count + 1) * 2 > m.slots.len() {
+        m.grow()
+    }
+    let mask = m.slots.len() - 1
+    let epoch = m.epoch
+    let target = (epoch.to_u64() << 32) | key.to_u64()
+    let idx = flat_hash_u32(key) & mask
+    loop {
+        let entry = m.slots[idx]
+        if (entry >> 32).to_u32() != epoch {
+            m.slots[idx] = target
+            m.vals[idx] = val
+            m.count += 1
+            return
+        }
+        if entry == target {
+            m.vals[idx] = val
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+// Epoch-stamped open-addressing map u64 -> u32 with O(1) reset.
+pub struct FlatMapU64U32 {
+    pub keys: Vec<u64>,
+    pub val_epochs: Vec<u64>, // (epoch << 32) | val
+    pub count: u64,
+    pub epoch: u32,
+    pub init_cap: u64,
+    pub max_keep_cap: u64,
+}
+
+pub fn FlatMapU64U32.new(init_cap: u64, max_keep_cap: u64) -> FlatMapU64U32 {
+    FlatMapU64U32 {
+        keys: flat_zero_u64(init_cap),
+        val_epochs: flat_zero_u64(init_cap),
+        count: 0,
+        epoch: 1,
+        init_cap,
+        max_keep_cap,
+    }
+}
+
+@inline(always)
+pub fn FlatMapU64U32.reset(mut m: FlatMapU64U32) {
+    if m.keys.len() > m.max_keep_cap {
+        m.keys = flat_zero_u64(m.init_cap)
+        m.val_epochs = flat_zero_u64(m.init_cap)
+        m.epoch = 1
+    } else if m.epoch == 4_294_967_295 {
+        let cap = m.val_epochs.len()
+        for i in 0..cap {
+            m.val_epochs[i] = 0
+        }
+        m.epoch = 1
+    } else {
+        m.epoch += 1
+    }
+    m.count = 0
+}
+
+fn FlatMapU64U32.grow(mut m: FlatMapU64U32) {
+    let cap = m.keys.len()
+    let new_cap = cap * 2
+    let new_mask = new_cap - 1
+    let new_keys = flat_zero_u64(new_cap)
+    let new_ve = flat_zero_u64(new_cap)
+    let epoch = m.epoch
+    for i in 0..cap {
+        let ve = m.val_epochs[i]
+        if (ve >> 32).to_u32() == epoch {
+            let k = m.keys[i]
+            let idx = flat_hash_u64(k) & new_mask
+            while (new_ve[idx] >> 32).to_u32() == epoch {
+                idx = (idx + 1) & new_mask
+            }
+            new_keys[idx] = k
+            new_ve[idx] = ve
+        }
+    }
+    m.keys = move new_keys
+    m.val_epochs = move new_ve
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn FlatMapU64U32.lookup(m: FlatMapU64U32, key: u64) -> Option<u32> {
+    if m.count == 0 {
+        return .None
+    }
+    let mask = m.keys.len() - 1
+    let epoch = m.epoch
+    let idx = flat_hash_u64(key) & mask
+    loop {
+        let ve = m.val_epochs[idx]
+        if (ve >> 32).to_u32() != epoch {
+            return .None
+        }
+        if m.keys[idx] == key {
+            return .Some((ve & 4_294_967_295).to_u32())
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn FlatMapU64U32.insert(mut m: FlatMapU64U32, key: u64, val: u32) {
+    if (m.count + 1) * 2 > m.keys.len() {
+        m.grow()
+    }
+    let mask = m.keys.len() - 1
+    let epoch = m.epoch
+    let ve_new = (epoch.to_u64() << 32) | val.to_u64()
+    let idx = flat_hash_u64(key) & mask
+    loop {
+        let ve = m.val_epochs[idx]
+        if (ve >> 32).to_u32() != epoch {
+            m.keys[idx] = key
+            m.val_epochs[idx] = ve_new
+            m.count += 1
+            return
+        }
+        if m.keys[idx] == key {
+            m.val_epochs[idx] = ve_new
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+// Epoch-stamped open-addressing set of u64 with O(1) reset.
+pub struct FlatSetU64 {
+    pub keys: Vec<u64>,
+    pub epochs: Vec<u32>,
+    pub count: u64,
+    pub epoch: u32,
+    pub init_cap: u64,
+    pub max_keep_cap: u64,
+}
+
+pub fn FlatSetU64.new(init_cap: u64, max_keep_cap: u64) -> FlatSetU64 {
+    FlatSetU64 {
+        keys: flat_zero_u64(init_cap),
+        epochs: flat_zero_u32(init_cap),
+        count: 0,
+        epoch: 1,
+        init_cap,
+        max_keep_cap,
+    }
+}
+
+@inline(always)
+pub fn FlatSetU64.reset(mut s: FlatSetU64) {
+    if s.keys.len() > s.max_keep_cap {
+        s.keys = flat_zero_u64(s.init_cap)
+        s.epochs = flat_zero_u32(s.init_cap)
+        s.epoch = 1
+    } else if s.epoch == 4_294_967_295 {
+        let cap = s.epochs.len()
+        for i in 0..cap {
+            s.epochs[i] = 0
+        }
+        s.epoch = 1
+    } else {
+        s.epoch += 1
+    }
+    s.count = 0
+}
+
+fn FlatSetU64.grow(mut s: FlatSetU64) {
+    let cap = s.keys.len()
+    let new_cap = cap * 2
+    let new_mask = new_cap - 1
+    let new_keys = flat_zero_u64(new_cap)
+    let new_epochs = flat_zero_u32(new_cap)
+    let epoch = s.epoch
+    for i in 0..cap {
+        if s.epochs[i] == epoch {
+            let k = s.keys[i]
+            let idx = flat_hash_u64(k) & new_mask
+            while new_epochs[idx] == epoch {
+                idx = (idx + 1) & new_mask
+            }
+            new_keys[idx] = k
+            new_epochs[idx] = epoch
+        }
+    }
+    s.keys = move new_keys
+    s.epochs = move new_epochs
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn FlatSetU64.contains(s: FlatSetU64, key: u64) -> bool {
+    if s.count == 0 {
+        return false
+    }
+    let mask = s.keys.len() - 1
+    let epoch = s.epoch
+    let idx = flat_hash_u64(key) & mask
+    loop {
+        if s.epochs[idx] != epoch {
+            return false
+        }
+        if s.keys[idx] == key {
+            return true
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn FlatSetU64.insert(mut s: FlatSetU64, key: u64) {
+    if (s.count + 1) * 2 > s.keys.len() {
+        s.grow()
+    }
+    let mask = s.keys.len() - 1
+    let epoch = s.epoch
+    let idx = flat_hash_u64(key) & mask
+    loop {
+        if s.epochs[idx] != epoch {
+            s.keys[idx] = key
+            s.epochs[idx] = epoch
+            s.count += 1
+            return
+        }
+        if s.keys[idx] == key {
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}

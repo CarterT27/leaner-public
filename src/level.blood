@@ -1,0 +1,1223 @@
+namespace leaner
+
+const LVL_DEDUP_INIT_CAP: u64 = 512
+
+// The steps of eval_concrete, above the level or the number each is for.
+const EVAL: u64 = 0
+const EVAL_ADD: u64 = 1
+const EVAL_MAX: u64 = 2
+const EVAL_IMAX: u64 = 3
+
+// The steps of normalize.
+const NORM: u64 = 0
+const NORM_IMAX: u64 = 1
+const NORM_MAX: u64 = 2
+const NORM_KEEP: u64 = 3 // the result is on `done`: put it in `parts`
+
+// Parts of levels are shared, so a level of n nodes can be a tree of 2^n. What goes through
+// levels takes them for trees, for that is fastest on small ones, but counts its steps. After
+// this many it goes on, or starts anew, with a record of the parts that it has seen.
+const LVL_STEPS: u32 = 500
+
+pub struct LevelStore {
+    pub base_len: u32,
+    pub scratch: Vec<LevelNode>,
+    pub max_cache: FlatMapU64U32,
+    atoms: Vec<u64>, // for covers_atoms
+    todo: Vec<u64>,
+    done: Vec<u32>, // the results of the finished parts of what is on `todo`
+    equivs: FlatMapU64U32, // pairs, smaller first: 1 = equal, 0 = not
+    parts: FlatMapU64U32, // what became of the parts of one level, see LVL_STEPS
+    pub dedup_slots: Vec<u64>,
+    pub dedup_count: u64,
+    pub dedup_epoch: u32,
+}
+
+@overflow(wrap)
+@inline(always)
+fn lvl_dedup_hash(node: LevelNode) -> u64 {
+    // The upper half depends on every bit. What `hash` has beyond this follows from it.
+    let parts = (node.a.to_u64() << 32) | node.b.to_u64()
+    ((parts * 0x9e3779b97f4a7c15) ^ (node.tag.to_u64() * 0xff51afd7ed558ccd)) * 0xc4ceb9fe1a85ec53 >> 32
+}
+
+pub fn LevelStore.new(env: Env) -> LevelStore {
+    LevelStore {
+        base_len: env.base_levels.len().to_u32(),
+        scratch: Vec.with_capacity<LevelNode>(256),
+        max_cache: FlatMapU64U32.new(256, 4096),
+        atoms: [],
+        todo: [],
+        done: [],
+        equivs: FlatMapU64U32.new(256, 4096),
+        parts: FlatMapU64U32.new(64, 4096),
+        dedup_slots: flat_zero_u64(LVL_DEDUP_INIT_CAP),
+        dedup_count: 0,
+        dedup_epoch: 1,
+    }
+}
+
+pub fn LevelStore.reset(mut ls: LevelStore) {
+    if ls.scratch.len() > 16_384 {
+        ls.scratch = Vec.with_capacity<LevelNode>(256)
+    } else {
+        ls.scratch.clear()
+    }
+    ls.max_cache.reset()
+    ls.equivs.reset()
+    if ls.dedup_slots.len() > 32_768 || ls.dedup_epoch == 4_294_967_295 {
+        ls.dedup_slots = flat_zero_u64(LVL_DEDUP_INIT_CAP)
+        ls.dedup_epoch = 1
+    } else {
+        ls.dedup_epoch += 1
+    }
+    ls.dedup_count = 0
+}
+
+fn LevelStore.dedup_rehash(mut ls: LevelStore, new_cap: u64) {
+    let slots = flat_zero_u64(new_cap)
+    let mask = new_cap - 1
+    let n = ls.scratch.len()
+    for i in 0..n {
+        let node = ls.scratch[i]
+        let idx = lvl_dedup_hash(node) & mask
+        while slots[idx] != 0 {
+            idx = (idx + 1) & mask
+        }
+        slots[idx] = (1 << 32) | (i + 1)
+    }
+    ls.dedup_slots = move slots
+    ls.dedup_count = n
+    ls.dedup_epoch = 1
+}
+
+@overflow(wrap)
+pub fn LevelStore.alloc_dedup(mut ls: LevelStore, node: LevelNode) -> u32 {
+    let cap = ls.dedup_slots.len()
+    if (ls.dedup_count + 1) * 2 > cap {
+        ls.dedup_rehash(cap * 2)
+        cap = ls.dedup_slots.len()
+    }
+    let mask = cap - 1
+    let epoch = ls.dedup_epoch
+    let epoch_hi = epoch.to_u64() << 32
+    let idx = lvl_dedup_hash(node) & mask
+    loop {
+        let entry = ls.dedup_slots[idx]
+        if (entry >> 32).to_u32() != epoch {
+            let scratch_idx = ls.scratch.len().to_u32()
+            ls.scratch.push(node)
+            ls.dedup_slots[idx] = epoch_hi | (scratch_idx.to_u64() + 1)
+            ls.dedup_count += 1
+            return ls.base_len + scratch_idx
+        }
+        let cand_idx = (entry & 4_294_967_295) - 1
+        if ls.scratch[cand_idx] == node {
+            return ls.base_len + cand_idx.to_u32()
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@inline(always)
+pub fn LevelStore.get(ls: LevelStore, env: Env, id: u32) -> LevelNode {
+    if id < ls.base_len {
+        env.base_levels[id.to_u64()]
+    } else {
+        ls.scratch[(id - ls.base_len).to_u64()]
+    }
+}
+
+@inline(always)
+pub fn LevelStore.mk_zero() -> u32 {
+    0
+}
+
+pub fn LevelStore.mk_succ(mut ls: LevelStore, env: Env, l: u32) -> u32 {
+    let n = ls.get(env, l)
+    let h = hash_mix64(0x9e3779b97f4a7c15, n.hash ^ 1)
+    ls.alloc_dedup(LevelNode {
+        tag: LVL_SUCC,
+        has_param: n.has_param,
+        a: l,
+        b: 0,
+        hash: h,
+    })
+}
+
+pub fn LevelStore.mk_param(mut ls: LevelStore, _env: Env, name_id: u32) -> u32 {
+    let h = hash_u32_pair(LVL_PARAM.to_u32(), name_id)
+    ls.alloc_dedup(LevelNode {
+        tag: LVL_PARAM,
+        has_param: true,
+        a: name_id,
+        b: 0,
+        hash: h,
+    })
+}
+
+// Levels can be nested far deeper than the stack of a thread allows, so nothing here
+// calls itself once per layer, or not for more than a few. Whether a level is always zero:
+@inline(always)
+pub fn LevelStore.is_zero(ls: LevelStore, env: Env, l: u32) -> bool {
+    let tag = ls.get(env, l).tag
+    if tag == LVL_ZERO {
+        true
+    } else if tag == LVL_SUCC || tag == LVL_PARAM {
+        false
+    } else {
+        ls.is_zero_max(env, l)
+    }
+}
+
+fn LevelStore.is_zero_max(ls: LevelStore, env: Env, l: u32) -> bool {
+    let todo: Vec<u32> = []
+    let cur = l
+    let left = LVL_STEPS
+    loop {
+        let n = ls.get(env, cur)
+        if n.tag == LVL_SUCC || n.tag == LVL_PARAM {
+            return false
+        }
+        if n.tag == LVL_IMAX {
+            // LVL_IMAX(a, b) is identically 0 iff b is identically 0
+            cur = n.b
+        } else if n.tag == LVL_MAX {
+            let y = ls.get(env, n.b)
+            if y.tag == LVL_SUCC || y.tag == LVL_PARAM { return false }
+            if left == 0 { return !ls.has_part(env, l, PART_NOT_ZERO) }
+            left -= 1
+            if y.tag != LVL_ZERO { todo.push(n.b) }
+            cur = n.a
+        } else {
+            if todo.is_empty() { return true }
+            cur = pop_u32(mut todo)
+        }
+    }
+}
+
+pub fn LevelStore.is_nonzero(ls: LevelStore, env: Env, l: u32) -> bool {
+    let todo: Vec<u32> = []
+    let cur = l
+    let left = LVL_STEPS
+    loop {
+        let n = ls.get(env, cur)
+        if n.tag == LVL_SUCC {
+            return true
+        }
+        if n.tag == LVL_IMAX {
+            // LVL_IMAX(a, b) is guaranteed >= 1 iff b is guaranteed >= 1
+            cur = n.b
+        } else if n.tag == LVL_MAX {
+            let y = ls.get(env, n.b)
+            if y.tag == LVL_SUCC { return true }
+            if left == 0 { return ls.has_part(env, l, PART_SUCC) }
+            left -= 1
+            if y.tag != LVL_ZERO && y.tag != LVL_PARAM { todo.push(n.b) }
+            cur = n.a
+        } else {
+            if todo.is_empty() { return false }
+            cur = pop_u32(mut todo)
+        }
+    }
+}
+
+const PART_NOT_ZERO: u8 = 0
+const PART_SUCC: u8 = 1
+
+// Whether `l` is a successor or, if asked for PART_NOT_ZERO, a parameter, or is a maximum with
+// such an argument, or an imax whose second argument is so. It sees each part once.
+@inline(never)
+fn LevelStore.has_part(ls: LevelStore, env: Env, l: u32, what: u8) -> bool {
+    let seen = FlatMapU64U32.new(256, 4096)
+    let todo: Vec<u32> = []
+    todo.push(l)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        if seen.lookup(x.to_u64()) is .Some(_) { continue }
+        seen.insert(x.to_u64(), 1)
+        let n = ls.get(env, x)
+        if n.tag == LVL_SUCC || (n.tag == LVL_PARAM && what == PART_NOT_ZERO) { return true }
+        if n.tag == LVL_MAX { todo.push(n.a) }
+        if n.tag == LVL_MAX || n.tag == LVL_IMAX { todo.push(n.b) }
+    }
+    false
+}
+
+pub fn LevelStore.get_offset_and_base(ls: LevelStore, env: Env, l: u32) -> (u32, u32) {
+    let cur = l
+    let off = 0u32
+    loop {
+        let n = ls.get(env, cur)
+        if n.tag == LVL_SUCC {
+            cur = n.a
+            off += 1
+        } else {
+            break
+        }
+    }
+    (cur, off)
+}
+
+fn LevelStore.add_offset(mut ls: LevelStore, env: Env, l: u32, k: u32) -> u32 {
+    let cur = l
+    let rem = k
+    while rem > 0 {
+        cur = ls.mk_succ(env, cur)
+        rem -= 1
+    }
+    cur
+}
+
+// The value of a level without parameters.
+fn LevelStore.eval_concrete(ls: LevelStore, env: Env, l: u32) -> u32 {
+    let (base, k) = ls.get_offset_and_base(env, l)
+    let n0 = ls.get(env, base)
+    if n0.tag != LVL_MAX && n0.tag != LVL_IMAX { return k }
+    let todo: Vec<u64> = []
+    let done: Vec<u32> = []
+    let left = LVL_STEPS
+    todo.push(l.to_u64())
+    while todo.len() > 0 {
+        let top = pop_u64(mut todo)
+        let step = top >> 32
+        let x = (top & 4_294_967_295).to_u32()
+        if step == EVAL {
+            if left == 0 { return ls.eval_shared(env, l) }
+            left -= 1
+            let (b, i) = ls.get_offset_and_base(env, x)
+            let n = ls.get(env, b)
+            if n.tag != LVL_MAX && n.tag != LVL_IMAX {
+                done.push(i)
+                continue
+            }
+            if i > 0 { todo.push((EVAL_ADD << 32) | i.to_u64()) }
+            if n.tag == LVL_MAX {
+                todo.push(EVAL_MAX << 32)
+                todo.push(n.b.to_u64())
+                todo.push(n.a.to_u64())
+            } else {
+                todo.push((EVAL_IMAX << 32) | n.a.to_u64())
+                todo.push(n.b.to_u64())
+            }
+            continue
+        }
+        let last = done.len() - 1
+        if step == EVAL_ADD {
+            done[last] += x
+        } else if step == EVAL_IMAX {
+            if done[last] != 0 {
+                todo.push(EVAL_MAX << 32)
+                todo.push(x.to_u64())
+            }
+        } else {
+            let v = done[last]
+            done.truncate(last)
+            if v > done[last - 1] { done[last - 1] = v }
+        }
+    }
+    done[0]
+}
+
+// The same, with each part's value found once.
+@inline(never)
+fn LevelStore.eval_shared(ls: LevelStore, env: Env, l: u32) -> u32 {
+    let known = FlatMapU64U32.new(256, 4096)
+    let todo: Vec<u32> = []
+    todo.push(l)
+    while todo.len() > 0 {
+        // A part waits below those that it waits for.
+        let x = todo[todo.len() - 1]
+        let n = ls.get(env, x)
+        let v = 0u32
+        if n.tag == LVL_SUCC {
+            let p = known.lookup(n.a.to_u64())
+            if p is .None { todo.push(n.a); continue }
+            v = p.unwrap_or(0) + 1
+        } else if n.tag == LVL_MAX || n.tag == LVL_IMAX {
+            let q = known.lookup(n.b.to_u64())
+            if q is .None { todo.push(n.b); continue }
+            v = q.unwrap_or(0)
+            if n.tag == LVL_MAX || v != 0 {
+                let p = known.lookup(n.a.to_u64())
+                if p is .None { todo.push(n.a); continue }
+                let w = p.unwrap_or(0)
+                if w > v { v = w }
+            }
+        }
+        known.insert(x.to_u64(), v)
+        todo.truncate(todo.len() - 1)
+    }
+    known.lookup(l.to_u64()).unwrap_or(0)
+}
+
+fn LevelStore.raw_max(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> u32 {
+    let n1 = ls.get(env, l1)
+    let n2 = ls.get(env, l2)
+    let h = hash_mix64(hash_mix64(0x6a09e667f3bcc908, n1.hash), n2.hash)
+    ls.alloc_dedup(LevelNode {
+        tag: LVL_MAX,
+        has_param: n1.has_param || n2.has_param,
+        a: l1,
+        b: l2,
+        hash: h,
+    })
+}
+
+fn LevelStore.raw_imax(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> u32 {
+    let n1 = ls.get(env, l1)
+    let n2 = ls.get(env, l2)
+    let h = hash_mix64(hash_mix64(0xbb67ae8584caa73b, n1.hash), n2.hash)
+    ls.alloc_dedup(LevelNode {
+        tag: LVL_IMAX,
+        has_param: n1.has_param || n2.has_param,
+        a: l1,
+        b: l2,
+        hash: h,
+    })
+}
+
+pub fn LevelStore.mk_max(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> u32 {
+    if l1 == l2 {
+        return l1
+    }
+    if ls.is_zero(env, l1) {
+        return l2
+    }
+    if ls.is_zero(env, l2) {
+        return l1
+    }
+    let key = (l1.to_u64() << 32) | l2.to_u64()
+    if ls.max_cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let n1 = ls.get(env, l1)
+    let n2 = ls.get(env, l2)
+    if !n1.has_param && !n2.has_param {
+        let v1 = ls.eval_concrete(env, l1)
+        let v2 = ls.eval_concrete(env, l2)
+        let res = if v1 >= v2 { l1 } else { l2 }
+        ls.max_cache.insert(key, res)
+        return res
+    }
+    // max(a, max(a, b)) = max(a, b), max(a, max(b, a)) = max(b, a)
+    if n2.tag == LVL_MAX && (n2.a == l1 || n2.b == l1) {
+        ls.max_cache.insert(key, l2)
+        return l2
+    }
+    if n1.tag == LVL_MAX && (n1.a == l2 || n1.b == l2) {
+        ls.max_cache.insert(key, l1)
+        return l1
+    }
+    // Peel succ layers: max(b + k1, b + k2) = b + max(k1, k2)
+    let (b1, k1) = ls.get_offset_and_base(env, l1)
+    let (b2, k2) = ls.get_offset_and_base(env, l2)
+    if b1 == b2 {
+        let res = if k1 >= k2 { l1 } else { l2 }
+        ls.max_cache.insert(key, res)
+        return res
+    }
+    // max(succ(a), succ(b)) = succ(max(a, b))
+    if n1.tag == LVL_SUCC && n2.tag == LVL_SUCC {
+        let min_k = if k1 < k2 { k1 } else { k2 }
+        let s1 = ls.add_offset(env, b1, k1 - min_k)
+        let s2 = ls.add_offset(env, b2, k2 - min_k)
+        let m = ls.mk_max(env, s1, s2)
+        let res = ls.add_offset(env, m, min_k)
+        ls.max_cache.insert(key, res)
+        return res
+    }
+    if !n1.has_param && ls.eval_concrete(env, l1) <= k2 {
+        ls.max_cache.insert(key, l2)
+        return l2
+    }
+    if !n2.has_param && ls.eval_concrete(env, l2) <= k1 {
+        ls.max_cache.insert(key, l1)
+        return l1
+    }
+    let res = ls.raw_max(env, l1, l2)
+    ls.max_cache.insert(key, res)
+    res
+}
+
+pub fn LevelStore.mk_imax(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> u32 {
+    if ls.is_zero(env, l2) {
+        return 0
+    }
+    if ls.is_nonzero(env, l2) {
+        return ls.mk_max(env, l1, l2)
+    }
+    if l1 == l2 {
+        return l1
+    }
+    if ls.is_zero(env, l1) {
+        return l2
+    }
+    ls.raw_imax(env, l1, l2)
+}
+
+// What `values` has for the parameter `name`, or NONE_U32.
+@inline(always)
+fn lvl_param_value(name: u32, params: [u32], values: [u32]) -> u32 {
+    let i = 0u64
+    while i < params.len() && i < values.len() {
+        if params[i] == name { return values[i] }
+        i += 1
+    }
+    NONE_U32
+}
+
+// The same as subst_params for a level without parameters, or one parameter below any
+// number of successors. For others NONE_U32.
+fn LevelStore.subst_simple(mut ls: LevelStore, env: Env, l: u32, params: [u32], subst: [u32]) -> u32 {
+    if !ls.get(env, l).has_param {
+        return l
+    }
+    let (base, k) = ls.get_offset_and_base(env, l)
+    let n = ls.get(env, base)
+    if n.tag != LVL_PARAM {
+        return NONE_U32
+    }
+    let v = lvl_param_value(n.a, params, subst)
+    if v == NONE_U32 || v == base { l } else { ls.add_offset(env, v, k) }
+}
+
+pub fn LevelStore.subst_params(mut ls: LevelStore, env: Env, l: u32, params: [u32], subst: [u32]) -> u32 {
+    if params.len() == 0 {
+        return l
+    }
+    let simple = ls.subst_simple(env, l, params, subst)
+    if simple != NONE_U32 {
+        return simple
+    }
+    // Only maxima below successors get on the lists. Each comes up twice, the second time
+    // with a mark, when those of its parts that are not simple are in `done`.
+    let from = ls.todo.len()
+    let left = LVL_STEPS
+    ls.todo.push(l.to_u64())
+    while ls.todo.len() > from {
+        let at = ls.todo.len() - 1
+        let x = (ls.todo[at] & 4_294_967_295).to_u32()
+        if left > 0 {
+            left -= 1
+            if left == 0 { ls.parts.reset() }
+        } else if ls.parts.lookup(x.to_u64()) is .Some(r) {
+            // With the mark set, its parts are on `done` and have to be taken from there.
+            if ls.todo[at] == x.to_u64() {
+                ls.todo.truncate(at)
+                ls.done.push(r)
+                continue
+            }
+        }
+        let (base, k) = ls.get_offset_and_base(env, x)
+        let n = ls.get(env, base)
+        let a2 = ls.subst_simple(env, n.a, params, subst)
+        let b2 = ls.subst_simple(env, n.b, params, subst)
+        if ls.todo[at] != x.to_u64() {
+            if b2 == NONE_U32 { b2 = pop_u32(mut ls.done) }
+            if a2 == NONE_U32 { a2 = pop_u32(mut ls.done) }
+        } else if a2 == NONE_U32 || b2 == NONE_U32 {
+            ls.todo[at] = (1 << 32) | x.to_u64()
+            if b2 == NONE_U32 { ls.todo.push(n.b.to_u64()) }
+            if a2 == NONE_U32 { ls.todo.push(n.a.to_u64()) }
+            continue
+        }
+        ls.todo.truncate(at)
+        let r = x
+        if a2 != n.a || b2 != n.b {
+            let m = if n.tag == LVL_MAX { ls.mk_max(env, a2, b2) } else { ls.mk_imax(env, a2, b2) }
+            // Another copy of `x` would keep mk_max from seeing that it is the same.
+            if m != base { r = ls.add_offset(env, m, k) }
+        }
+        if left == 0 { ls.parts.insert(x.to_u64(), r) }
+        ls.done.push(r)
+    }
+    pop_u32(mut ls.done)
+}
+
+// inst_params without a call for a parameter or a level that has none, as most parts are.
+@inline(always)
+fn LevelStore.inst_part(mut ls: LevelStore, env: Env, l: u32, params: [u32], values: [u32], deep: u32) -> u32 {
+    let n = ls.get(env, l)
+    if !n.has_param { return l }
+    if n.tag != LVL_PARAM { return ls.inst_params(env, l, params, values, deep) }
+    lvl_param_value(n.a, params, values)
+}
+
+// The same as subst_params if every parameter in `l` is among `params`, or else NONE_U32.
+// It calls itself for `deep` layers at most.
+fn LevelStore.inst_params(mut ls: LevelStore, env: Env, l: u32, params: [u32], values: [u32], deep: u32) -> u32 {
+    let n = ls.get(env, l)
+    if !n.has_param { return l }
+    if n.tag == LVL_PARAM { return lvl_param_value(n.a, params, values) }
+    if deep == 0 {
+        return if ls.has_undef_param(env, l, params) { NONE_U32 } else { ls.subst_params(env, l, params, values) }
+    }
+    let a = ls.inst_part(env, n.a, params, values, deep - 1)
+    if a == NONE_U32 { return NONE_U32 }
+    if n.tag == LVL_SUCC { return if a == n.a { l } else { ls.mk_succ(env, a) } }
+    let b = ls.inst_part(env, n.b, params, values, deep - 1)
+    if b == NONE_U32 { return NONE_U32 }
+    if a == n.a && b == n.b { return l }
+    if n.tag == LVL_MAX { ls.mk_max(env, a, b) } else { ls.mk_imax(env, a, b) }
+}
+
+fn LevelStore.subst_param(mut ls: LevelStore, env: Env, l: u32, param_name: u32, repl: u32) -> u32 {
+    let params: [u32; 1] = [param_name]
+    let subst: [u32; 1] = [repl]
+    ls.subst_params(env, l, params, subst)
+}
+
+pub fn LevelStore.has_undef_param(ls: LevelStore, env: Env, l: u32, params: [u32]) -> bool {
+    let todo: Vec<u32> = []
+    let cur = l
+    let left = LVL_STEPS
+    loop {
+        let n = ls.get(env, cur)
+        if n.tag == LVL_PARAM {
+            if !slice_contains_u32(params, n.a) { return true }
+        } else if n.has_param {
+            if n.tag != LVL_SUCC {
+                let y = ls.get(env, n.b)
+                if y.tag == LVL_PARAM {
+                    if !slice_contains_u32(params, y.a) { return true }
+                } else if y.has_param {
+                    if left == 0 { return ls.has_undef_part(env, l, params) }
+                    left -= 1
+                    todo.push(n.b)
+                }
+            }
+            cur = n.a
+            continue
+        }
+        if todo.is_empty() { return false }
+        cur = pop_u32(mut todo)
+    }
+}
+
+// The same, seeing each part once.
+@inline(never)
+fn LevelStore.has_undef_part(ls: LevelStore, env: Env, l: u32, params: [u32]) -> bool {
+    let seen = FlatMapU64U32.new(256, 4096)
+    let todo: Vec<u32> = []
+    todo.push(l)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        let n = ls.get(env, x)
+        if !n.has_param || seen.lookup(x.to_u64()) is .Some(_) { continue }
+        seen.insert(x.to_u64(), 1)
+        if n.tag == LVL_PARAM {
+            if !slice_contains_u32(params, n.a) { return true }
+            continue
+        }
+        if n.tag != LVL_SUCC { todo.push(n.b) }
+        todo.push(n.a)
+    }
+    false
+}
+
+// Flatten normalized max terms (already distributed over succ) into out
+fn LevelStore.push_max_args(ls: LevelStore, env: Env, l: u32, mut out: Vec<u32>) {
+    let todo: Vec<u32> = []
+    let left = LVL_STEPS
+    let seen = FlatMapU64U32.new(1, 1)
+    todo.push(l)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        if left > 0 {
+            left -= 1
+        } else if seen.lookup(x.to_u64()) is .Some(_) {
+            // `join_max` keeps one of each.
+            continue
+        } else {
+            seen.insert(x.to_u64(), 1)
+        }
+        let n = ls.get(env, x)
+        if n.tag == LVL_MAX {
+            todo.push(n.b)
+            todo.push(n.a)
+        } else if !ls.is_zero(env, x) {
+            out.push(x)
+        }
+    }
+}
+
+// Normalization for level comparison:
+// - Evaluates concrete subterms
+// - Eliminates zero/nonzero imax
+// - Distributes succ over max
+// - Distributes imax(a, max(b, c)) -> max(imax(a, b), imax(a, c))
+// - Distributes imax(a, imax(b, c)) -> max(imax(a, c), imax(b, c))
+// - Flattens nested max and deduplicates / removes subsumed terms
+fn LevelStore.normalize(mut ls: LevelStore, env: Env, l: u32) -> u32 {
+    let from = ls.todo.len()
+    let left = LVL_STEPS
+    ls.todo.push(l.to_u64())
+    while ls.todo.len() > from {
+        let top = pop_u64(mut ls.todo)
+        let step = top >> 32
+        let x = (top & 4_294_967_295).to_u32()
+        if step == NORM_KEEP {
+            ls.parts.insert(x.to_u64(), ls.done[ls.done.len() - 1])
+            continue
+        }
+        if left > 0 {
+            left -= 1
+            if left == 0 { ls.parts.reset() }
+        } else if step == NORM {
+            if ls.parts.lookup(x.to_u64()) is .Some(r) {
+                ls.done.push(r)
+                continue
+            }
+            ls.todo.push((NORM_KEEP << 32) | x.to_u64())
+        }
+        let (base, k) = ls.get_offset_and_base(env, x)
+        let nb = ls.get(env, base)
+        if step == NORM_IMAX {
+            let b_norm = pop_u32(mut ls.done)
+            let a_norm = pop_u32(mut ls.done)
+            ls.normalize_imax(env, base, k, a_norm, b_norm)
+        } else if step == NORM_MAX {
+            let b_norm = pop_u32(mut ls.done)
+            let a_norm = pop_u32(mut ls.done)
+            let r = ls.join_max(env, a_norm, b_norm)
+            ls.done.push(r)
+        } else if !nb.has_param {
+            let v = ls.eval_concrete(env, x)
+            let r = ls.add_offset(env, 0, v)
+            ls.done.push(r)
+        } else if nb.tag == LVL_IMAX {
+            ls.todo.push((NORM_IMAX << 32) | x.to_u64())
+            ls.todo.push(nb.b.to_u64())
+            ls.todo.push(nb.a.to_u64())
+        } else if nb.tag == LVL_MAX {
+            let sa = ls.add_offset(env, nb.a, k)
+            let sb = ls.add_offset(env, nb.b, k)
+            ls.todo.push((NORM_MAX << 32) | x.to_u64())
+            ls.todo.push(sb.to_u64())
+            ls.todo.push(sa.to_u64())
+        } else {
+            ls.done.push(x)
+        }
+    }
+    pop_u32(mut ls.done)
+}
+
+// The normal form of imax + k whose arguments have the normal forms given, or
+// another level that is equal and has yet to be normalized.
+fn LevelStore.normalize_imax(mut ls: LevelStore, env: Env, base: u32, k: u32, a_norm: u32, b_norm: u32) {
+    if ls.is_zero(env, b_norm) {
+        let r = ls.add_offset(env, 0, k)
+        ls.done.push(r)
+        return
+    }
+    let nb = ls.get(env, base)
+    let nb2 = ls.get(env, b_norm)
+    let m = 0u32
+    if ls.is_nonzero(env, b_norm) {
+        m = ls.mk_max(env, a_norm, b_norm)
+    } else if nb2.tag == LVL_MAX {
+        let i1 = ls.mk_imax(env, a_norm, nb2.a)
+        let i2 = ls.mk_imax(env, a_norm, nb2.b)
+        m = ls.raw_max(env, i1, i2)
+    } else if nb2.tag == LVL_IMAX {
+        let i1 = ls.mk_imax(env, a_norm, nb2.b)
+        let i2 = ls.mk_imax(env, nb2.a, nb2.b)
+        m = ls.raw_max(env, i1, i2)
+    } else {
+        let im = if a_norm == nb.a && b_norm == nb.b {
+            base
+        } else {
+            ls.mk_imax(env, a_norm, b_norm)
+        }
+        let r = ls.add_offset(env, im, k)
+        ls.done.push(r)
+        return
+    }
+    let shifted = ls.add_offset(env, m, k)
+    ls.todo.push(shifted.to_u64())
+}
+
+// The maximum of two normal forms.
+fn LevelStore.join_max(mut ls: LevelStore, env: Env, a_norm: u32, b_norm: u32) -> u32 {
+    let raw_args: Vec<u32> = []
+    ls.push_max_args(env, a_norm, mut raw_args)
+    ls.push_max_args(env, b_norm, mut raw_args)
+    if raw_args.len() == 0 {
+        return 0
+    }
+    // Keep only non-subsumed terms (comparing identical bases by offset, and
+    // concrete terms against any term's offset).
+    let kept: Vec<u32> = []
+    for i in 0..raw_args.len() {
+        let cand = raw_args[i]
+        let (cb, ck) = ls.get_offset_and_base(env, cand)
+        let subsumed = for j in 0..raw_args.len() {
+            if i != j {
+                let other = raw_args[j]
+                let (ob, ok) = ls.get_offset_and_base(env, other)
+                if cb == ob {
+                    if ok > ck || (ok == ck && j < i) { break true }
+                } else if cb == 0 && ok >= ck {
+                    break true
+                }
+            }
+        } else { false }
+        if !subsumed {
+            kept.push(cand)
+        }
+    }
+    let acc = kept[0]
+    for idx in 1..kept.len() {
+        acc = ls.raw_max(env, acc, kept[idx])
+    }
+    acc
+}
+
+fn LevelStore.find_imax_param(ls: LevelStore, env: Env, l: u32) -> u32 {
+    let todo: Vec<u32> = []
+    let left = LVL_STEPS
+    let seen = FlatMapU64U32.new(1, 1)
+    todo.push(l)
+    while todo.len() > 0 {
+        let x = pop_u32(mut todo)
+        let n = ls.get(env, x)
+        if !n.has_param { continue }
+        if left > 0 {
+            left -= 1
+        } else if seen.lookup(x.to_u64()) is .Some(_) {
+            continue
+        } else {
+            seen.insert(x.to_u64(), 1)
+        }
+        if n.tag == LVL_SUCC {
+            todo.push(n.a)
+        } else if n.tag == LVL_MAX {
+            todo.push(n.b)
+            todo.push(n.a)
+        } else if n.tag == LVL_IMAX {
+            let nb = ls.get(env, n.b)
+            if nb.tag == LVL_PARAM { return nb.a }
+            todo.push(n.a)
+            todo.push(n.b)
+        }
+    }
+    NONE_U32
+}
+
+// What stands for a level without its offset in `atoms`: whether it is a parameter in
+// the top bit, then its name or its number, then 31 bits for the offset.
+@inline(always)
+fn lvl_atom(id: u64, n: LevelNode) -> u64 {
+    if n.tag == LVL_PARAM { 0x8000000000000000 | (n.a.to_u64() << 31) } else { id << 31 }
+}
+
+// Adds levels with offsets to `atoms` of which `l` is at least the maximum: what is under
+// its successors and maxima, and also the second argument of imax. The greatest offset, or
+// NONE_U32 if there are too many steps: shared parts are listed again each time. As no offset
+// is above the number of steps, `fuel` also keeps it within its 31 bits, here and in covers_atoms.
+fn LevelStore.list_atoms(mut ls: LevelStore, env: Env, l: u32) -> u32 {
+    let greatest = 0u64
+    let fuel = 10000u32
+    ls.todo.clear()
+    ls.todo.push(l.to_u64() << 32)
+    while ls.todo.len() > 0 {
+        if fuel == 0 { return NONE_U32 }
+        fuel -= 1
+        let top = pop_u64(mut ls.todo)
+        let id = top >> 32
+        let offset = top & 4_294_967_295
+        let n = ls.get(env, id.to_u32())
+        if n.tag == LVL_SUCC {
+            ls.todo.push((n.a.to_u64() << 32) | (offset + 1))
+        } else if n.tag == LVL_MAX {
+            ls.todo.push((n.b.to_u64() << 32) | offset)
+            ls.todo.push((n.a.to_u64() << 32) | offset)
+        } else {
+            if offset > greatest { greatest = offset }
+            ls.atoms.push(lvl_atom(id, n) | offset)
+            if n.tag == LVL_IMAX { ls.todo.push((n.b.to_u64() << 32) | offset) }
+        }
+    }
+    greatest.to_u32()
+}
+
+// Whether each part of the maximum `b` is in `atoms` of `a` with at least the same offset,
+// so that a >= b. An imax may be there itself, or else both of its arguments, whose maximum
+// is at least as great. In long maxima `covers` takes far longer to see the same.
+fn LevelStore.covers_atoms(mut ls: LevelStore, env: Env, a: u32, b: u32) -> bool {
+    ls.atoms.clear()
+    let greatest = ls.list_atoms(env, a)
+    if greatest == NONE_U32 { return false }
+    let fuel = 10000u32
+    ls.todo.clear()
+    ls.todo.push(b.to_u64() << 32)
+    while ls.todo.len() > 0 {
+        if fuel == 0 { return false }
+        fuel -= 1
+        let top = pop_u64(mut ls.todo)
+        let id = top >> 32
+        let offset = top & 4_294_967_295
+        let n = ls.get(env, id.to_u32())
+        if n.tag == LVL_SUCC {
+            ls.todo.push((n.a.to_u64() << 32) | (offset + 1))
+            continue
+        }
+        if n.tag != LVL_MAX {
+            if n.tag == LVL_ZERO && offset <= greatest.to_u64() { continue }
+            let y = lvl_atom(id, n) | offset
+            let all = ls.atoms.view_of()
+            let k = 0u64
+            while k < all.len() && (all[k] < y || (all[k] ^ y) > 2_147_483_647) { k += 1 }
+            if k < all.len() { continue }
+            if n.tag != LVL_IMAX { return false }
+        }
+        ls.todo.push((n.b.to_u64() << 32) | offset)
+        ls.todo.push((n.a.to_u64() << 32) | offset)
+    }
+    true
+}
+
+// A sufficient test for a + i >= b + j. Carry offsets through maxima
+// without constructing a normalized expression. A failed test (including
+// exhausted fuel) always falls back to the general comparison.
+fn LevelStore.covers(ls: LevelStore, env: Env, a0: u32, b0: u32) -> bool {
+    let fuel = 100000u32
+    let rest: Vec<Compare> = []
+    let g = Compare { all: true, step: 0, depth: 0, a: a0, i: 0, b: b0, j: 0 }
+    loop {
+        // Either this step settles `g`, or it leaves another for it.
+        let yes = g.i >= g.j && (g.a == g.b || g.b == 0)
+        if !yes && fuel > 0 {
+            fuel -= 1
+            let y = ls.get(env, g.b)
+            let x = ls.get(env, g.a)
+            if y.tag == LVL_SUCC {
+                g.b = y.a
+                g.j += 1
+                continue
+            }
+            if y.tag == LVL_MAX {
+                rest.push(Compare { all: true, b: y.b, ..g })
+                g.b = y.a
+                continue
+            }
+            if x.tag == LVL_SUCC {
+                g.a = x.a
+                g.i += 1
+                continue
+            }
+            if x.tag == LVL_MAX {
+                rest.push(Compare { all: false, a: x.b, ..g })
+                g.a = x.a
+                continue
+            }
+            if g.i >= g.j && x.tag == y.tag {
+                if x.tag == LVL_IMAX {
+                    // imax is monotone, but succ does not distribute over it.
+                    rest.push(Compare { all: true, step: 0, depth: 0, a: x.b, i: 0, b: y.b, j: 0 })
+                    g = Compare { all: true, step: 0, depth: 0, a: x.a, i: 0, b: y.a, j: 0 }
+                    continue
+                }
+                yes = x.tag == LVL_PARAM && x.a == y.a
+            }
+        }
+        if !next_compare(yes, mut rest, mut g) { return yes }
+    }
+}
+
+// A comparison a + i >= b + j that is yet to be done. Only `covers` uses the offsets, and only
+// `is_geq_core` uses `step` and `depth`.
+@derive(Copy)
+struct Compare {
+    all: bool, // on a list: both this and the one before it must hold, else either
+    step: u8,
+    depth: u32,
+    a: u32,
+    i: u64,
+    b: u32,
+    j: u64,
+}
+
+// Goes on with the last on the list that can still change the answer to `yes`,
+// the result of the one before it. False when there is none.
+fn next_compare(yes: bool, mut rest: Vec<Compare>, mut g: Compare) -> bool {
+    while rest.len() > 0 {
+        let at = rest.len() - 1
+        let next = rest[at]
+        rest.truncate(at)
+        if next.all == yes {
+            g = next
+            return true
+        }
+    }
+    false
+}
+
+fn LevelStore.is_geq_core(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    let rest: Vec<Compare> = []
+    let g = Compare { all: true, step: 0, depth: 0, a: l1, i: 0, b: l2, j: 0 }
+    loop {
+        let r = ls.compare_step(env, mut rest, mut g)
+        if r != 0 && !next_compare(r == 1, mut rest, mut g) { return r == 1 }
+    }
+}
+
+// One step of a >= b for two normal forms: 1 if it holds, 2 if not, and 0 if that is
+// now up to the comparisons in `g` and at the end of `rest`.
+fn LevelStore.compare_step(mut ls: LevelStore, env: Env, mut rest: Vec<Compare>, mut g: Compare) -> u8 {
+    let n1 = ls.get(env, g.a)
+    let n2 = ls.get(env, g.b)
+    if g.step == 0 {
+        if g.a == g.b || ls.is_zero(env, g.b) {
+            return 1
+        }
+        if !n1.has_param && !n2.has_param {
+            return if ls.eval_concrete(env, g.a) >= ls.eval_concrete(env, g.b) { 1 } else { 2 }
+        }
+        if n2.tag == LVL_MAX {
+            rest.push(Compare { all: true, b: n2.b, ..g })
+            g.b = n2.a
+            return 0
+        }
+        if n1.tag == LVL_MAX {
+            rest.push(Compare { all: false, step: 1, ..g })
+            rest.push(Compare { all: false, a: n1.b, ..g })
+            g.a = n1.a
+            return 0
+        }
+    }
+    let (b1, k1) = ls.get_offset_and_base(env, g.a)
+    let (b2, k2) = ls.get_offset_and_base(env, g.b)
+    if g.step <= 1 {
+        if b1 == b2 || ls.level_struct_eq(env, b1, b2) || ls.is_zero(env, b2) {
+            return if k1 >= k2 { 1 } else { 2 }
+        }
+        // Distribute any pending succ offset over Max
+        let nb2 = ls.get(env, b2)
+        if nb2.tag == LVL_MAX {
+            let s2a = ls.add_offset(env, nb2.a, k2)
+            let s2b = ls.add_offset(env, nb2.b, k2)
+            rest.push(Compare { all: true, step: 0, b: s2b, ..g })
+            g.b = s2a
+            g.step = 0
+            return 0
+        }
+        let nb1 = ls.get(env, b1)
+        // At offset zero these are exactly the two comparisons of n1 above.
+        // Repeating them makes a failed lookup in a chain of maxima exponential.
+        if k1 != 0 && nb1.tag == LVL_MAX {
+            let s1a = ls.add_offset(env, nb1.a, k1)
+            let s1b = ls.add_offset(env, nb1.b, k1)
+            rest.push(Compare { all: false, step: 2, ..g })
+            rest.push(Compare { all: false, step: 0, a: s1b, ..g })
+            g.a = s1a
+            g.step = 0
+            return 0
+        }
+    }
+    // Subtract common succ offset before case-splitting on imax params
+    let c1 = g.a
+    let c2 = g.b
+    if k1 > 0 && k2 > 0 {
+        let min_k = if k1 < k2 { k1 } else { k2 }
+        c1 = ls.add_offset(env, b1, k1 - min_k)
+        c2 = ls.add_offset(env, b2, k2 - min_k)
+    }
+    if g.depth >= 64 {
+        return 2
+    }
+    let split_p = ls.find_imax_param(env, c2)
+    if split_p == NONE_U32 {
+        split_p = ls.find_imax_param(env, c1)
+    }
+    if split_p == NONE_U32 {
+        return 2
+    }
+    let last = g.step == 3
+    let repl = 0u32
+    if last {
+        let p_node = ls.mk_param(env, split_p)
+        repl = ls.mk_succ(env, p_node)
+    }
+    let with_c1 = ls.subst_param(env, c1, split_p, repl)
+    let with_c2 = ls.subst_param(env, c2, split_p, repl)
+    let s1 = ls.normalize(env, with_c1)
+    let s2 = ls.normalize(env, with_c2)
+    if !last {
+        rest.push(Compare { all: true, step: 3, ..g })
+    } else if s1 == c1 && s2 == c2 {
+        // Guard against degenerate no-progress split
+        return 2
+    }
+    g.a = s1
+    g.b = s2
+    g.step = 0
+    g.depth += 1
+    0
+}
+
+// Most comparisons that fail do so for simple values of the parameters. `probe`
+// computes a level for sixteen choices of them at once. One choice for which l1 < l2
+// proves that l1 >= l2 does not hold; none proves nothing.
+@inline(never)
+fn LevelStore.less_somewhere(ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    let fuel = 200u32
+    let x = ls.probe(env, l1, mut fuel)
+    let y = ls.probe(env, l2, mut fuel)
+    fuel > 0 && (x < y).bitmask() != 0
+}
+
+// The parameter `p` in the sixteen choices: in each a few parameters are great, first in
+// one order and then in the reverse, and the others are 0 or 1.
+@inline(always)
+@overflow(wrap)
+fn lvl_choice(p: u32) -> simd<u16, 16> {
+    let lane = std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7])
+    let flip = std.simd.u16x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023])
+    let bits = std.simd.u16x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768])
+    let none = std.simd.u16x16.splat(0)
+    let one = std.simd.u16x16.splat(1)
+    let great = ((std.simd.u16x16.splat(((p >> 3) & 1023).to_u16())) ^ flip) + std.simd.u16x16.splat(2)
+    let hash = std.simd.u16x16.splat(((p * 2_654_435_769) >> 16).to_u16())
+    let small = std.simd.u16x16.select((hash & bits) == none, none, one)
+    std.simd.u16x16.select(lane == std.simd.u16x16.splat((p & 7).to_u16()), great, small)
+}
+
+@inline(always)
+fn lvl_max(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, b, a) }
+
+// `l` for these choices, if there is fuel left. It limits the steps, and so the depth
+// and the numbers too.
+@inline(never)
+@overflow(wrap)
+fn LevelStore.probe(ls: LevelStore, env: Env, l: u32, mut fuel: u32) -> simd<u16, 16> {
+    let none = std.simd.u16x16.splat(0)
+    let best = none
+    let off = 0u16
+    let cur = l
+    loop {
+        if fuel == 0 { return best }
+        fuel -= 1
+        let n = ls.get(env, cur)
+        let v = none
+        if n.tag == LVL_SUCC {
+            off += 1
+            cur = n.a
+            continue
+        } else if n.tag == LVL_MAX {
+            let a = ls.probe(env, n.a, mut fuel)
+            best = lvl_max(best, a + std.simd.u16x16.splat(off))
+            cur = n.b
+            continue
+        } else if n.tag == LVL_IMAX {
+            let a = ls.probe(env, n.a, mut fuel)
+            let b = ls.probe(env, n.b, mut fuel)
+            v = std.simd.u16x16.select(b == none, none, lvl_max(a, b))
+        } else if n.tag == LVL_PARAM {
+            v = lvl_choice(n.a)
+        }
+        return lvl_max(best, v + std.simd.u16x16.splat(off))
+    }
+}
+
+@inline(never)
+pub fn LevelStore.is_geq(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    if l1 == l2 {
+        return true
+    }
+    if ls.is_zero(env, l2) {
+        return true
+    }
+    let n1 = ls.get(env, l1)
+    let n2 = ls.get(env, l2)
+    if !n1.has_param && !n2.has_param {
+        return ls.eval_concrete(env, l1) >= ls.eval_concrete(env, l2)
+    }
+    if ls.covers_atoms(env, l1, l2) { return true }
+    if ls.less_somewhere(env, l1, l2) { return false }
+    if ls.covers(env, l1, l2) { return true }
+    let nl1 = ls.normalize(env, l1)
+    let nl2 = ls.normalize(env, l2)
+    ls.is_geq_core(env, nl1, nl2)
+}
+
+@inline(never)
+pub fn LevelStore.is_equiv(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    if l1 == l2 { return true }
+    let key = if l1 < l2 { (l1.to_u64() << 32) | l2.to_u64() } else { (l2.to_u64() << 32) | l1.to_u64() }
+    if ls.equivs.lookup(key) is .Some(r) { return r == 1 }
+    let same = ls.is_geq(env, l1, l2) && ls.is_geq(env, l2, l1)
+    ls.equivs.insert(key, if same { 1 } else { 0 })
+    same
+}
+
+// Whether two levels are equal as far as the tests that take little time can tell.
+// They still see shared parts each time, so both levels must be known to be small.
+@inline(never)
+pub fn LevelStore.is_plainly_equiv(mut ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    if l1 == l2 { return true }
+    if !ls.get(env, l1).has_param && !ls.get(env, l2).has_param {
+        return ls.eval_concrete(env, l1) == ls.eval_concrete(env, l2)
+    }
+    ls.covers_atoms(env, l1, l2) && ls.covers_atoms(env, l2, l1)
+}
+
+// The same as level_struct_eq, for levels that share parts: a pair seen before is not looked at
+// again, for the first difference ends this.
+@inline(never)
+fn LevelStore.same_parts(ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    let seen = FlatMapU64U32.new(256, 4096)
+    let todo: Vec<u64> = []
+    todo.push((l1.to_u64() << 32) | l2.to_u64())
+    while todo.len() > 0 {
+        let key = pop_u64(mut todo)
+        let x = (key >> 32).to_u32()
+        let y = (key & 4_294_967_295).to_u32()
+        if x == y || seen.lookup(key) is .Some(_) { continue }
+        seen.insert(key, 1)
+        let n1 = ls.get(env, x)
+        let n2 = ls.get(env, y)
+        if n1.tag != n2.tag || n1.has_param != n2.has_param { return false }
+        if n1.tag == LVL_PARAM {
+            if n1.a != n2.a { return false }
+        } else if n1.tag != LVL_ZERO {
+            if n1.tag != LVL_SUCC { todo.push((n1.b.to_u64() << 32) | n2.b.to_u64()) }
+            todo.push((n1.a.to_u64() << 32) | n2.a.to_u64())
+        }
+    }
+    true
+}
+
+// Structural equality, without normalization and without a new level
+pub fn LevelStore.level_struct_eq(ls: LevelStore, env: Env, l1: u32, l2: u32) -> bool {
+    let todo: Vec<u64> = []
+    let left = LVL_STEPS
+    let x = l1
+    let y = l2
+    loop {
+        if x != y {
+            let n1 = ls.get(env, x)
+            let n2 = ls.get(env, y)
+            if n1.tag != n2.tag || n1.has_param != n2.has_param {
+                return false
+            }
+            if n1.tag == LVL_PARAM {
+                if n1.a != n2.a { return false }
+            } else if n1.tag != LVL_ZERO {
+                if n1.tag != LVL_SUCC && n1.b != n2.b {
+                    if left == 0 { return ls.same_parts(env, l1, l2) }
+                    left -= 1
+                    todo.push((n1.b.to_u64() << 32) | n2.b.to_u64())
+                }
+                x = n1.a
+                y = n2.a
+                continue
+            }
+        }
+        if todo.is_empty() { return true }
+        let top = pop_u64(mut todo)
+        x = (top >> 32).to_u32()
+        y = (top & 4_294_967_295).to_u32()
+    }
+}

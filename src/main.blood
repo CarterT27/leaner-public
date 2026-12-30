@@ -1,0 +1,477 @@
+namespace leaner
+
+const STREAM_CHUNK_BYTES: u64 = 4_194_304 // 4 MiB
+const PROGRESS_STEP_DECLS: u64 = 10_000
+const MAX_PIECE_BYTES: u64 = 67_108_864 // each reader has a buffer for one
+const MANY_EXPRS: u64 = 131_072 // with fewer, no table of the checker is large enough for huge pages
+
+struct CliArgs {
+    mode: str,
+    input_path: str,
+    num_threads: u64,
+    max_depth: u32,
+    piece_bytes: u64,
+    poison: bool,
+    whole: bool,
+    permit_all_axioms: bool,
+    permitted_axioms: Vec<str>,
+    decls: Vec<str>,
+    quiet: bool,
+    verbose: bool,
+    show_progress: bool,
+    mem_stats: bool,
+    huge_pages: u8,
+    only_decl: str,
+    show_help: bool,
+}
+
+fn default_permitted_axioms() -> Vec<str> {
+    ["propext", "Classical.choice", "Quot.sound"]
+}
+
+fn print_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    print_out("$s\n")
+}
+
+fn print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    print_line("Usage:")
+    print_line("  leaner check <file.ndjson|-> [--threads N] [--permit-axiom NAME]... [--allow-all-axioms] [--quiet] [--verbose] [--progress]")
+    print_line("  leaner verify <file.lean> [--decls d1,d2,...] [--threads N] [--permit-axiom NAME]... [--allow-all-axioms] [--quiet] [--verbose] [--progress]")
+    print_line("  --only NAME additionally requires NAME to be present. The entire export is checked.")
+    print_line("  --max-depth N sets declaration checking depth (default 2500, max 20000). Larger limits need a 128 MiB stack and apply only on the main thread.")
+    print_line("  --piece-bytes N makes several threads read even a small file, N bytes at a time. For tests.")
+    print_line("  --whole keeps all expressions in memory instead of checking the export in regions.")
+    print_line("  --poison spoils expressions as soon as several threads should be done with them. For tests.")
+    print_line("  --mem-stats prints the memory in use after loading and after checking.")
+    print_line("  --huge-pages auto|on|off asks Linux for huge pages as far as it has them free (default), always or never.")
+    print_line("  leaner --help | -h")
+}
+
+fn format_ms(ns: u64) -> str {
+    let whole_ms = ns / 1_000_000
+    let frac_ms = (ns % 1_000_000) / 10_000
+    let d1 = frac_ms / 10
+    let d2 = frac_ms % 10
+    "$whole_ms.$d1$d2 ms"
+}
+
+fn parse_u64_arg(flag: str, val: str) -> u64 fails { KernelError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        _ => { fail KernelError.make("CliError", "invalid integer for $flag: $val") }
+    }
+}
+
+// The value after a flag. `i` moves on to it.
+fn next_arg(args: Vec<str>, mut i: u64, flag: str) -> str fails { KernelError } {
+    i += 1
+    if i >= args.len() {
+        fail KernelError.make("CliError", "missing value for $flag")
+    }
+    args[i].clone()
+}
+
+fn parse_cli(args: Vec<str>) -> CliArgs fails { KernelError } {
+    let out = CliArgs {
+        mode: "",
+        input_path: "",
+        num_threads: 1,
+        max_depth: DEFAULT_TC_DEPTH,
+        piece_bytes: 0,
+        poison: false,
+        permit_all_axioms: false,
+        permitted_axioms: [],
+        decls: [],
+        quiet: false,
+        verbose: false,
+        show_progress: false,
+        whole: false,
+        mem_stats: false,
+        huge_pages: HUGE_AUTO,
+        only_decl: "",
+        show_help: false,
+    }
+    let n = args.len()
+    if n == 0 {
+        out.show_help = true
+        return out
+    }
+    let first = args[0]
+    if first == "--help" || first == "-h" {
+        out.show_help = true
+        return out
+    }
+    if first != "check" && first != "verify" {
+        fail KernelError.make("CliError", "unknown subcommand '$first' (expected 'check' or 'verify')")
+    }
+    out.mode = first.clone()
+
+    let i = 1u64
+    while i < n {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.show_help = true
+            return out
+        } else if a == "--threads" {
+            let t = parse_u64_arg(a, next_arg(args, mut i, a)?)?
+            // More than this many would only wait for each other, and each costs time to start.
+            out.num_threads = if t == 0 { 1 } else if t > 1024 { 1024 } else { t }
+        } else if a == "--max-depth" {
+            let depth = parse_u64_arg(a, next_arg(args, mut i, a)?)?
+            if depth == 0 || depth > 20_000 {
+                fail KernelError.make("CliError", "--max-depth must be in 1..20000")
+            }
+            out.max_depth = depth.to_u32()
+        } else if a == "--piece-bytes" {
+            out.piece_bytes = parse_u64_arg(a, next_arg(args, mut i, a)?)?
+            if out.piece_bytes > MAX_PIECE_BYTES {
+                fail KernelError.make("CliError", "--piece-bytes must be at most $MAX_PIECE_BYTES")
+            }
+        } else if a == "--whole" {
+            out.whole = true
+        } else if a == "--poison" {
+            out.poison = true
+        } else if a == "--permit-axiom" {
+            out.permitted_axioms.push(next_arg(args, mut i, a)?)
+        } else if a == "--allow-all-axioms" {
+            out.permit_all_axioms = true
+        } else if a == "--decls" {
+            i += 1
+            if i >= n || out.mode != "verify" {
+                fail KernelError.make("CliError", "--decls requires a value and verify mode")
+            }
+            let parts = args[i].split(",")
+            let pi = 0u64
+            while pi < parts.len() {
+                let p = parts[pi].trim()
+                if p.is_empty() || p.starts_with("-") {
+                    fail KernelError.make("CliError", "invalid declaration name")
+                }
+                out.decls.push(move p)
+                pi += 1
+            }
+        } else if a == "--quiet" || a == "-q" {
+            out.quiet = true
+        } else if a == "--verbose" || a == "-v" {
+            out.verbose = true
+        } else if a == "--progress" {
+            out.show_progress = true
+        } else if a == "--mem-stats" {
+            out.mem_stats = true
+        } else if a == "--huge-pages" {
+            out.huge_pages = match next_arg(args, mut i, a)? {
+                "auto" => HUGE_AUTO,
+                "on" => HUGE_ON,
+                "off" => HUGE_OFF,
+                _ => { fail KernelError.make("CliError", "--huge-pages must be auto, on or off") }
+            }
+        } else if a == "--only" {
+            i += 1
+            if i >= n || args[i].trim().is_empty() {
+                fail KernelError.make("CliError", "missing value for --only")
+            }
+            out.only_decl = args[i].clone()
+        } else if a != "-" && a.starts_with("-") {
+            fail KernelError.make("CliError", "unknown flag: $a")
+        } else if out.input_path.is_empty() {
+            out.input_path = a.clone()
+        } else {
+            fail KernelError.make("CliError", "unexpected extra argument: $a")
+        }
+        i += 1
+    }
+
+    if out.input_path.is_empty() {
+        fail KernelError.make("CliError", "missing input file path")
+    }
+    if out.mode == "verify" && out.input_path == "-" {
+        fail KernelError.make("CliError", "stdin ('-') is only supported with 'check'")
+    }
+    out
+}
+
+fn stream_parse_stdin() -> Env needs { std.sys.Stdio } fails { KernelError } {
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    let sp = StreamParser.new(0)
+    loop {
+        buf.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail KernelError.make("IoError", "failed to read from stdin")
+            }
+        }
+        if got == 0 {
+            break
+        }
+        sp.feed_chunk(buf.view_of())?
+    }
+    sp.finish()?
+}
+
+// Reads the export, with `several` readers if they can. A pipe can be read only once and
+// from one opening, so nothing here opens the path again.
+fn parse_file(ndjson_path: str, threads: u64, piece_bytes: u64, how: LoadHow, mut several: bool, mut g: HugePages) -> Env needs { std.sys.Fs, std.tasks.Tasks, Pages } fails { KernelError } {
+    let fd = try {
+        std.sys.Fs.open(ndjson_path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail KernelError.make("IoError", "failed to open $ndjson_path")
+        }
+    }
+    if load_parallel(fd, threads, piece_bytes, how, mut g) is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        several = true
+        return e
+    }
+    let est_size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => { 0 }
+    }
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    let sp = StreamParser.new(est_size)
+    sp.ask_huge(mut g, est_size)
+    let read_err: Option<KernelError> = .None
+    loop {
+        buf.clear()
+        let got = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                read_err = .Some(KernelError.make("IoError", "failed to read $ndjson_path"))
+                break
+            }
+        }
+        if got == 0 {
+            break
+        }
+        try {
+            sp.feed_chunk(buf.view_of())?
+        } catch {
+            e => {
+                read_err = .Some(e)
+                break
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if read_err is .Some(e) {
+        fail e
+    }
+    sp.finish()?
+}
+
+fn mib(bytes: u64) -> u64 { (bytes + 524_288) / 1_048_576 }
+
+fn print_mem(when: str) needs { std.sys.Stdio } {
+    let now = match std.perf.rss_bytes() { .Some(x) => mib(x), .None => 0 }
+    let peak = match std.perf.peak_rss_bytes() { .Some(x) => mib(x), .None => 0 }
+    print_err("memory $when: $now MiB resident, peak $peak MiB")
+}
+
+// What the loaded export takes, without space that is set aside but unused.
+fn print_env_mem(env: Env) needs { std.sys.Stdio } {
+    let k = env.regions.list.len()
+    let n = env.expr_count()
+    let exprs = mib(if k > 0 { env.regions.lines_bytes() } else { n * std.mem.size_of<ExprNode>() })
+    if k > 0 { print_err("  $k regions, with the expressions as lines") }
+    let levels = mib(env.base_levels.len() * std.mem.size_of<LevelNode>() + (env.base_us_pool.len() * 4))
+    let names = mib(env.names.len() * (std.mem.size_of<NameNode>() + 4) + env.name_strs.len() * std.mem.size_of<str>())
+    let decls = mib(env.decls.len() * std.mem.size_of<DeclEntry>() + (env.decl_lparams_pool.len() + env.decl_names_pool.len()) * 4)
+    print_err("  $n expressions $exprs MiB, levels and their lists $levels MiB, names $names MiB and long texts, declarations $decls MiB")
+}
+
+// `ndjson_path` is what `args` name, or the export that was made of it.
+fn check_ndjson_file(
+    args: CliArgs,
+    ndjson_path: str,
+    mut cfg: CheckConfig,
+    mut huge: HugePages,
+    compile_ns: u64,
+    export_ns: u64,
+    show_lean_times: bool,
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Pages } fails { KernelError } {
+    let t_total_0 = std.perf.now_ns()
+
+    let t_parse_0 = std.perf.now_ns()
+    let several = false
+    // Progress is counted in declarations, not in regions.
+    let how: LoadHow = if args.show_progress || args.whole { .Whole } else if cfg.poison { .Poison } else { .ByRegion }
+    let env = if ndjson_path == "-" {
+        stream_parse_stdin()?
+    } else {
+        parse_file(ndjson_path, cfg.num_threads, args.piece_bytes, how, mut several, mut huge)?
+    }
+    let parse_ns = std.perf.now_ns() - t_parse_0
+
+    if args.verbose {
+        let n_names = env.names.len()
+        let n_exprs = env.expr_count()
+        let n_decls = env.decls.len()
+        let p_str = format_ms(parse_ns)
+        let how = if several { " by several readers" } else { "" }
+        print_err("parsed $n_names names, $n_exprs exprs, $n_decls decls in $p_str$how")
+    }
+
+    if cfg.num_threads > 1 { give_back_memory() }
+    if args.mem_stats {
+        print_mem("after loading")
+        print_env_mem(env)
+    }
+
+    let t_check_0 = std.perf.now_ns()
+    for ti in 0..args.decls.len() {
+        require_target(env, args.decls[ti])?
+    }
+    let progress_step = if args.show_progress { PROGRESS_STEP_DECLS } else { 0 }
+    if env.base_exprs.len() >= MANY_EXPRS { huge.look(memory_need(env.base_exprs.len() * BYTES_PER_EXPR)) }
+    cfg.huge_bytes = huge.left
+    // Only the main thread can rely on the process stack limit. Keep the
+    // worker depth bounded even if the caller requested a deeper retry.
+    let main_depth = cfg.max_depth
+    if cfg.num_threads > 1 && cfg.max_depth > DEFAULT_TC_DEPTH { cfg.max_depth = DEFAULT_TC_DEPTH }
+    let stats = loop {
+        try { break check_env_with_progress(env, cfg, progress_step)? } catch {
+            e => {
+                // Which limits a checker runs into depends on what it remembers, and each of
+                // several has seen only a part of the declarations. One thread decides then,
+                // which also needs the least memory.
+                let limited = cfg.num_threads > 1 && (e.kind == "ResourceLimit" || e.kind == "MemoryLimit")
+                if !limited { fail e }
+                cfg.num_threads = 1
+                cfg.max_depth = main_depth
+                if args.verbose { print_err("retrying on the main thread after a worker resource limit") }
+                if args.verbose && env.regions.list.len() > 0 { print_err("putting all expressions into memory") }
+                env.complete()
+            }
+        }
+    }
+    let check_ns = std.perf.now_ns() - t_check_0
+    let total_ns = std.perf.now_ns() - t_total_0 + compile_ns + export_ns
+    if args.verbose && cfg.num_threads <= 1 {
+        let n = stats.gave_up
+        print_err("the fast engine gave up $n times")
+    }
+    if args.mem_stats {
+        print_mem("after checking")
+        let why = huge.why
+        let most = if huge.limit == NO_LIMIT { "for all large tables" } else { let m = mib(huge.limit); "for at most $m MiB" }
+        print_err("huge pages asked $most: $why")
+    }
+
+    if !args.quiet {
+        let total_decls = stats.total_decls
+        let thms = stats.thms_checked
+        let defs = stats.defs_checked
+        let opaques = stats.opaques_checked
+        let axioms = stats.axioms_checked
+        let quots = stats.quots_checked
+        let inds = stats.inductives_checked
+        let ctors = stats.ctors_checked
+        let recs = stats.recs_checked
+        print_line("OK: verified $total_decls declarations")
+        print_line("  theorems: $thms, defs: $defs, opaques: $opaques, axioms: $axioms, quots: $quots")
+        print_line("  inductives: $inds, ctors: $ctors, recs: $recs")
+        if show_lean_times {
+            let c_str = format_ms(compile_ns)
+            let e_str = format_ms(export_ns)
+            print_line("  lean compile: $c_str, export: $e_str")
+        }
+        let p_str = format_ms(parse_ns)
+        let k_str = format_ms(check_ns)
+        let tot_str = format_ms(total_ns)
+        let check_tps = if check_ns > 0 {
+            (total_decls * 1_000_000_000) / check_ns
+        } else {
+            0
+        }
+        print_line("  parse: $p_str, check: $k_str, total: $tot_str")
+        print_line("  throughput: $check_tps decls/sec")
+        if stats.axiom_names.len() == 0 {
+            print_line("  axioms declared: (none)")
+        } else {
+            let ax_list = std.text.join(stats.axiom_names, ", ")
+            print_line("  axioms declared: $ax_list")
+        }
+    }
+    // The tables would be given back one text at a time.
+    if !show_lean_times && cfg.num_threads <= 1 { Pages.exit(0) }
+}
+
+fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks, Pages } {
+    let args = std.os.args()
+    let parsed = try {
+        parse_cli(args)?
+    } catch {
+        e => {
+            let kind = e.kind
+            let msg = e.msg
+            print_err("error [$kind]: $msg")
+            print_usage()
+            return 1
+        }
+    }
+    if parsed.show_help {
+        print_usage()
+        return 0
+    }
+
+    let permitted = if parsed.permitted_axioms.is_empty() { default_permitted_axioms() } else { parsed.permitted_axioms.clone() }
+    set_up_malloc(parsed.num_threads)
+    let cfg = CheckConfig {
+        num_threads: parsed.num_threads,
+        max_depth: parsed.max_depth,
+        permit_all_axioms: parsed.permit_all_axioms,
+        permitted_axioms: move permitted,
+        only_decl: parsed.only_decl.clone(),
+        poison: parsed.poison,
+        huge_bytes: 0,
+    }
+    let huge = HugePages.new(parsed.huge_pages)
+
+    try {
+        if parsed.mode == "check" {
+            check_ndjson_file(parsed, parsed.input_path, mut cfg, mut huge, 0, 0, false)?
+        } else {
+            let tmpdir = make_export_dir()?
+            let tmp_ndjson = "$tmpdir/export.ndjson"
+            try {
+                let (compile_ns, export_ns) = compile_and_export_lean(parsed.input_path, parsed.decls, tmpdir, tmp_ndjson)?
+                check_ndjson_file(parsed, tmp_ndjson, mut cfg, mut huge, compile_ns, export_ns, true)?
+            } catch {
+                e => { cleanup_export_dir(tmpdir); fail e }
+            }
+            cleanup_export_dir(tmpdir)
+        }
+    } catch {
+        e => {
+            let kind = e.kind
+            let msg = e.msg
+            print_err("error [$kind]: $msg")
+            // Arena convention: a decline makes no claim about validity, and neither does a file that cannot be read.
+            if kind == "IoError" || kind == "ResourceLimit" || kind == "MemoryLimit" || kind == "UnsupportedVersion" || kind == "InternalError" {
+                return 2
+            }
+            return 1
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, Pages } {
+        run_main()
+    }
+}

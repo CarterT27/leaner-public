@@ -1,0 +1,802 @@
+namespace leaner
+
+// The numbers above 64 bits of the fast engine. Their limbs, lowest first, follow each other
+// in one pool, and a result is computed in a buffer that stays from one operation to the next:
+// `grind` counts up and down between numbers of a million bits, and most of what it computes
+// is there already. TypeChecker computes with std.bigint, and so do gcd and most powers here:
+// what they compute takes longer than to convert the numbers.
+
+@derive(Copy)
+pub struct BigNat { part: u64, at: u64, len: u64 }
+
+pub struct BigNats {
+    // The first two limbs of the first part are the operands of one limb. Another part is
+    // added when one is full: one that grew would for a while be there twice, and there can be
+    // gigabytes of this. A number of more than LARGE limbs is a part by itself.
+    pool: Vec<Vec<u64>>,
+    open: u64, // the part that the next number goes to
+    used: u64, // of that part
+    held: u64, // limbs in all parts but the first
+    all: Vec<BigNat>, // each of two limbs or more
+    // Of more than LARGE limbs only from the start of an operation until its result is kept or
+    // found. Then this buffer becomes a part of the pool or is freed, so that no operation
+    // writes to one that numbers are in, and what stays between two operations is small.
+    work: Vec<u64>,
+    len: u64, // of the result in `work`
+    rest: Vec<u64>, // of a division, and what it divides by
+    by: Vec<u64>,
+}
+
+const FIRST_PART: u64 = 4096
+const NEXT_PART: u64 = 1_048_576
+const LARGE: u64 = 65_536
+// 1 GB, of which the zeros that a shift leaves take no memory. A declaration that begins without
+// the numbers computes what it shares with others again: with less than this, a few hundred that
+// share some numbers of 2^29 bits took minutes.
+const MOST_HELD: u64 = 134_217_728
+// Limbs that are copied or filled in one go.
+const LIMB_BLOCK: u64 = 128
+// A product whose factors are both longer is put together from smaller ones.
+const MAX_ROWS: u64 = 32
+
+pub fn BigNats.new() -> BigNats {
+    BigNats { pool: [], open: 0, used: 2, held: 0, all: [], work: [], len: 0, rest: [], by: [] }
+}
+
+pub fn BigNats.clear(mut b: BigNats) {
+    b.pool.truncate(1)
+    b.open = 0
+    b.used = 2
+    b.held = 0
+    b.all.clear()
+    b.done()
+}
+
+fn BigNats.begin(mut b: BigNats) {
+    if b.pool.is_empty() { b.pool.push(Vec.filled<u64>(FIRST_PART, 0)) }
+}
+
+// Whether the numbers take so much memory that the next declaration should begin without them.
+pub fn BigNats.is_full(b: BigNats) -> bool { b.held > MOST_HELD }
+
+// Number `i`.
+pub fn BigNats.get(b: BigNats, i: u32) -> BigNat { b.all[i.to_u64()] }
+
+// `x` as an operand, on side 0 or 1.
+pub fn BigNats.small(mut b: BigNats, x: u64, side: u64) -> BigNat {
+    b.begin()
+    b.pool[0][side] = x
+    BigNat { part: 0, at: side, len: if x == 0 { 0 } else { 1 } }
+}
+
+pub fn BigNats.limbs(b: BigNats, x: BigNat) -> [u64] { b.pool[x.part][x.at..x.at + x.len] }
+
+pub fn BigNats.result(b: BigNats) -> [u64] { b.work[0..b.len] }
+
+// Makes `work` long enough for `n` limbs. For more than LARGE it is new, and all 0.
+fn BigNats.room(mut b: BigNats, n: u64) {
+    if n > LARGE {
+        b.work = [] // free the old one before making another
+        b.work = Vec.filled<u64>(n, 0)
+    } else if b.work.len() < n || b.work.len() > LARGE {
+        let most = n + (n >> 1) + 64
+        b.work = Vec.filled<u64>(if most < LARGE { most } else { LARGE }, 0)
+    }
+}
+
+// The result is not needed any more.
+pub fn BigNats.done(mut b: BigNats) {
+    if b.work.len() > LARGE { b.work = [] }
+}
+
+// Whether no large buffer is left that no number is in.
+pub fn BigNats.is_small(b: BigNats) -> bool { b.work.len() <= LARGE && b.rest.len() <= LARGE * 2 && b.by.len() <= LARGE * 2 }
+
+// Keeps the result as the next number, and says which it is.
+pub fn BigNats.keep(mut b: BigNats) -> u32 {
+    let n = b.len
+    b.begin()
+    let i = b.all.len().to_u32()
+    if n > LARGE {
+        b.all.push(BigNat { part: b.pool.len(), at: 0, len: n })
+        b.held += n
+        if n >= b.work.len() - (b.work.len() >> 3) {
+            b.pool.push(std.mem.replace(mut b.work, []))
+        } else {
+            let own = Vec.filled<u64>(n, 0)
+            copy_limbs(b.work[0..n], mut own.slice_mut(0, n))
+            b.pool.push(move own)
+            b.done()
+        }
+        return i
+    }
+    if b.pool[b.open].len() - b.used < n {
+        b.open = b.pool.len()
+        b.used = 0
+        b.held += NEXT_PART
+        b.pool.push(Vec.filled<u64>(NEXT_PART, 0))
+    }
+    let at = b.used
+    copy_limbs(b.work[0..n], mut b.pool[b.open].slice_mut(at, at + n))
+    b.all.push(BigNat { part: b.open, at, len: n })
+    b.used = at + n
+    b.done()
+    i
+}
+
+pub fn BigNats.is_result(b: BigNats, i: u32) -> bool { same_limbs(b.limbs(b.get(i)), b.result()) }
+
+pub fn BigNats.set_small(mut b: BigNats, x: u64) {
+    b.room(1)
+    b.work[0] = x
+    b.len = if x == 0 { 0 } else { 1 }
+}
+
+pub fn BigNats.set_big(mut b: BigNats, x: std.bigint.BigInt) {
+    let n = (x.bit_len() + 63) >> 6
+    b.room(n)
+    limbs_of(x, mut b.work.slice_mut(0, n))
+    b.len = n
+}
+
+// `x` has at most std.bigint.MAX_LIMBS limbs, see big_of.
+pub fn BigNats.to_natval(b: BigNats, x: BigNat) -> NatVal {
+    if x.len == 0 { return NatVal.from_u64(0) }
+    NatVal.from_big(big_of(b.limbs(x)))
+}
+
+pub fn BigNats.add(mut b: BigNats, x: BigNat, y: BigNat) {
+    let (p, q) = if x.len >= y.len { (x, y) } else { (y, x) }
+    b.room(p.len + 1)
+    b.len = add_limbs(b.pool[p.part][p.at..p.at + p.len], b.pool[q.part][q.at..q.at + q.len], mut b.work.slice_mut(0, p.len + 1))
+}
+
+// `y` is not above `x`.
+pub fn BigNats.sub(mut b: BigNats, x: BigNat, y: BigNat) {
+    b.room(x.len)
+    b.len = sub_limbs(b.pool[x.part][x.at..x.at + x.len], b.pool[y.part][y.at..y.at + y.len], mut b.work.slice_mut(0, x.len))
+}
+
+// `x` is not 0.
+pub fn BigNats.shl(mut b: BigNats, x: BigNat, bits: u64) {
+    let n = x.len + (bits >> 6) + 1
+    if n > LARGE && x.len > 1 && is_power_of_2(b.limbs(x)) {
+        // Of a new buffer only the limbs that are not 0 are written, and only those take memory.
+        let size = limbs_bits(b.limbs(x))
+        let one = b.small(1, 0)
+        b.shl(one, bits + size - 1)
+        return
+    }
+    b.room(n)
+    b.len = shl_limbs(b.pool[x.part][x.at..x.at + x.len], bits, n > LARGE, mut b.work.slice_mut(0, n))
+}
+
+// `x` has more than `bits` bits.
+pub fn BigNats.shr(mut b: BigNats, x: BigNat, bits: u64) {
+    let n = x.len - (bits >> 6)
+    b.room(n)
+    b.len = shr_limbs(b.pool[x.part][x.at..x.at + x.len], bits, mut b.work.slice_mut(0, n))
+}
+
+// Neither is 0.
+pub fn BigNats.mul(mut b: BigNats, x: BigNat, y: BigNat) {
+    if is_power_of_2(b.limbs(x)) {
+        b.shl(y, limbs_bits(b.limbs(x)) - 1)
+        return
+    }
+    if is_power_of_2(b.limbs(y)) {
+        b.shl(x, limbs_bits(b.limbs(y)) - 1)
+        return
+    }
+    let n = x.len + y.len
+    b.room(n)
+    mul_limbs(b.pool[x.part][x.at..x.at + x.len], b.pool[y.part][y.at..y.at + y.len], n > LARGE, mut b.work.slice_mut(0, n))
+    b.len = trimmed(b.work[0..n])
+}
+
+// x / y, or x % y if `rest`, where `y` is not 0 and not above `x`.
+pub fn BigNats.div(mut b: BigNats, x: BigNat, y: BigNat, rest: bool) {
+    let n = x.len
+    let m = y.len
+    if m == 1 {
+        b.room(if rest { 1 } else { n })
+        let kept = if rest { 0 } else { n }
+        let left = div_by_limb(b.pool[x.part][x.at..x.at + n], b.pool[y.part][y.at], mut b.work.slice_mut(0, kept))
+        if rest { b.set_small(left) } else { b.len = trimmed(b.work[0..n]) }
+        return
+    }
+    if b.rest.len() < n + 1 { b.rest = Vec.filled<u64>(if n < LARGE { n * 2 } else { n + 1 }, 0) }
+    if b.by.len() < m + 1 { b.by = Vec.filled<u64>(if m < LARGE { m * 2 } else { m + 1 }, 0) }
+    let shift = b.pool[y.part][y.at + m - 1].leading_zeros()
+    shl_within(b.pool[x.part][x.at..x.at + n], shift, mut b.rest.slice_mut(0, n + 1))
+    shl_within(b.pool[y.part][y.at..y.at + m], shift, mut b.by.slice_mut(0, m + 1))
+    div_limbs(mut b.rest.slice_mut(0, n + 1), b.by[0..m])
+    if n >= LARGE { b.by = [] }
+    let k = n - m + 1
+    if rest {
+        b.room(m)
+        b.len = shr_limbs(b.rest[0..m], shift, mut b.work.slice_mut(0, m))
+    } else if k > LARGE {
+        // The buffer it is in becomes the one for the result, so that there is no other.
+        for i in 0..k {
+            b.rest[i] = b.rest[m + i]
+        }
+        b.len = trimmed(b.rest[0..k])
+        b.work = std.mem.replace(mut b.rest, [])
+    } else {
+        b.room(k)
+        copy_limbs(b.rest[m..n + 1], mut b.work.slice_mut(0, k))
+        b.len = trimmed(b.work[0..k])
+    }
+    if n >= LARGE { b.rest = [] }
+}
+
+pub fn BigNats.bit_and(mut b: BigNats, x: BigNat, y: BigNat) {
+    let n = if x.len < y.len { x.len } else { y.len }
+    b.room(n)
+    and_limbs(b.pool[x.part][x.at..x.at + n], b.pool[y.part][y.at..y.at + n], mut b.work.slice_mut(0, n))
+    b.len = trimmed(b.work[0..n])
+}
+
+// x | y, or x ^ y if `xor`.
+pub fn BigNats.bit_or(mut b: BigNats, x: BigNat, y: BigNat, xor: bool) {
+    let (p, q) = if x.len >= y.len { (x, y) } else { (y, x) }
+    let m = q.len
+    b.room(p.len)
+    if xor {
+        xor_limbs(b.pool[p.part][p.at..p.at + m], b.pool[q.part][q.at..q.at + m], mut b.work.slice_mut(0, m))
+    } else {
+        or_limbs(b.pool[p.part][p.at..p.at + m], b.pool[q.part][q.at..q.at + m], mut b.work.slice_mut(0, m))
+    }
+    copy_limbs(b.pool[p.part][p.at + m..p.at + p.len], mut b.work.slice_mut(m, p.len))
+    b.len = trimmed(b.work[0..p.len])
+}
+
+// How many bits a number has whose highest limb is not 0.
+pub fn limbs_bits(a: [u64]) -> u64 {
+    if a.len() == 0 { return 0 }
+    a.len() * 64 - a[a.len() - 1].leading_zeros()
+}
+
+@overflow(wrap)
+pub fn is_power_of_2(a: [u64]) -> bool {
+    let n = a.len()
+    if n == 0 { return false }
+    let top = a[n - 1]
+    if top == 0 || (top & (top - 1)) != 0 { return false }
+    let i = 0u64
+    while i + 1 < n {
+        if a[i] != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+@overflow(wrap)
+fn trimmed(a: [u64]) -> u64 {
+    let n = a.len()
+    while n > 0 && a[n - 1] == 0 { n -= 1 }
+    n
+}
+
+@overflow(wrap)
+pub fn same_limbs(a: [u64], b: [u64]) -> bool {
+    let n = a.len()
+    if b.len() != n { return false }
+    assert a.len() == n && b.len() == n
+    let i = 0u64
+    while n - i >= 8 {
+        let d = (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) | (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3])
+            | (a[i + 4] ^ b[i + 4]) | (a[i + 5] ^ b[i + 5]) | (a[i + 6] ^ b[i + 6]) | (a[i + 7] ^ b[i + 7])
+        if d != 0 { return false }
+        i += 8
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// Whether a <= b, where the highest limb of neither is 0.
+@overflow(wrap)
+pub fn limbs_le(a: [u64], b: [u64]) -> bool {
+    let n = a.len()
+    if b.len() != n { return n < b.len() }
+    assert a.len() == n && b.len() == n
+    while n > 0 {
+        n -= 1
+        if a[n] != b[n] { return a[n] < b[n] }
+    }
+    true
+}
+
+// Sets `o`, which is as long, to `a`.
+@overflow(wrap)
+fn copy_limbs(a: [u64], mut o: [u64]) {
+    let n = a.len()
+    assert o.len() >= n
+    let i = 0u64
+    while i < n {
+        let k = if n - i < LIMB_BLOCK { n - i } else { LIMB_BLOCK }
+        copy_block(a[i..i + k], mut o[i..i + k])
+        i += k
+    }
+}
+
+@overflow(wrap)
+fn copy_block(a: [u64], mut o: [u64]) {
+    let n = a.len()
+    assert o.len() == n
+    for i in 0..n {
+        o[i] = a[i]
+    }
+}
+
+@overflow(wrap)
+fn zero_limbs(mut o: [u64]) {
+    let n = o.len()
+    let i = 0u64
+    while i < n {
+        let k = if n - i < LIMB_BLOCK { n - i } else { LIMB_BLOCK }
+        zero_block(mut o[i..i + k])
+        i += k
+    }
+}
+
+@overflow(wrap)
+fn zero_block(mut o: [u64]) {
+    let n = o.len()
+    for i in 0..n {
+        o[i] = 0
+    }
+}
+
+// o = a + b, and how long that is. `b` is not longer than `a`, and `o` one longer.
+@overflow(wrap)
+pub fn add_limbs(a: [u64], b: [u64], mut o: [u64]) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    assert m <= n && o.len() == n + 1
+    let c = false
+    let i = 0u64
+    while m - i >= 4 {
+        let (s0, c0) = std.u64.carrying_add(a[i], b[i], c)
+        let (s1, c1) = std.u64.carrying_add(a[i + 1], b[i + 1], c0)
+        let (s2, c2) = std.u64.carrying_add(a[i + 2], b[i + 2], c1)
+        let (s3, c3) = std.u64.carrying_add(a[i + 3], b[i + 3], c2)
+        o[i] = s0
+        o[i + 1] = s1
+        o[i + 2] = s2
+        o[i + 3] = s3
+        c = c3
+        i += 4
+    }
+    while i < m {
+        let (s, d) = std.u64.carrying_add(a[i], b[i], c)
+        o[i] = s
+        c = d
+        i += 1
+    }
+    while c && i < n {
+        let s = a[i] + 1
+        o[i] = s
+        c = s == 0
+        i += 1
+    }
+    copy_limbs(a[i..n], mut o[i..n])
+    if c {
+        o[n] = 1
+        return n + 1
+    }
+    n
+}
+
+// o = a - b, and how long that is. `b` is not above `a`, and `o` as long as `a`.
+@overflow(wrap)
+pub fn sub_limbs(a: [u64], b: [u64], mut o: [u64]) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    assert m <= n && o.len() == n
+    let c = false
+    let i = 0u64
+    while m - i >= 4 {
+        let (s0, c0) = std.u64.borrowing_sub(a[i], b[i], c)
+        let (s1, c1) = std.u64.borrowing_sub(a[i + 1], b[i + 1], c0)
+        let (s2, c2) = std.u64.borrowing_sub(a[i + 2], b[i + 2], c1)
+        let (s3, c3) = std.u64.borrowing_sub(a[i + 3], b[i + 3], c2)
+        o[i] = s0
+        o[i + 1] = s1
+        o[i + 2] = s2
+        o[i + 3] = s3
+        c = c3
+        i += 4
+    }
+    while i < m {
+        let (s, d) = std.u64.borrowing_sub(a[i], b[i], c)
+        o[i] = s
+        c = d
+        i += 1
+    }
+    while c && i < n {
+        let x = a[i]
+        o[i] = x - 1
+        c = x == 0
+        i += 1
+    }
+    assert !c
+    copy_limbs(a[i..n], mut o[i..n])
+    trimmed(o)
+}
+
+// o = a * 2 ^ bits, and how long that is. `o` has a limb more than that shift moves `a` to,
+// and is all 0 if `clean`.
+@overflow(wrap)
+pub fn shl_limbs(a: [u64], bits: u64, clean: bool, mut o: [u64]) -> u64 {
+    let n = a.len()
+    let words = bits >> 6
+    let r = bits & 63
+    assert n > 0 && o.len() == n + words + 1
+    if !clean { zero_limbs(mut o[0..words]) }
+    shl_within(a, r, mut o[words..words + n + 1])
+    trimmed(o)
+}
+
+// o = a * 2 ^ r, for r < 64. `o` is one limb longer than `a`.
+@overflow(wrap)
+fn shl_within(a: [u64], r: u64, mut o: [u64]) {
+    let n = a.len()
+    assert n > 0 && o.len() == n + 1
+    if r == 0 {
+        copy_limbs(a, mut o[0..n])
+        o[n] = 0
+        return
+    }
+    let l = 64 - r
+    o[0] = a[0] << r
+    for i in 1..n {
+        o[i] = (a[i] << r) | (a[i - 1] >> l)
+    }
+    o[n] = a[n - 1] >> l
+}
+
+// o = a / 2 ^ bits, and how long that is. `o` is as long as the limbs that shift leaves.
+@overflow(wrap)
+pub fn shr_limbs(a: [u64], bits: u64, mut o: [u64]) -> u64 {
+    let words = bits >> 6
+    let r = bits & 63
+    assert words < a.len() && o.len() == a.len() - words
+    let from = a[words..a.len()]
+    let n = from.len()
+    if r == 0 {
+        copy_limbs(from, mut o)
+    } else {
+        let l = 64 - r
+        let i = 0u64
+        while i + 1 < n {
+            o[i] = (from[i] >> r) | (from[i + 1] << l)
+            i += 1
+        }
+        o[n - 1] = from[n - 1] >> r
+    }
+    trimmed(o)
+}
+
+// o = a * b. `o` is as long as both, and is all 0 if `clean`.
+pub fn mul_limbs(a: [u64], b: [u64], clean: bool, mut o: [u64]) {
+    let n = a.len()
+    let m = b.len()
+    if n < m {
+        mul_limbs(b, a, clean, mut o)
+        return
+    }
+    assert o.len() == n + m
+    if m <= MAX_ROWS {
+        if !clean { zero_limbs(mut o[0..n]) }
+        for j in 0..m {
+            add_row(a, b[j], mut o[j..j + n + 1])
+        }
+        return
+    }
+    // Large numbers next to a power of 2 have halves that are short or 0.
+    let k = trimmed(a)
+    let l = trimmed(b)
+    if k < n || l < m {
+        if !clean { zero_limbs(mut o[k + l..n + m]) }
+        if k == 0 || l == 0 {
+            if !clean { zero_limbs(mut o[0..k + l]) }
+            return
+        }
+        mul_limbs(a[0..k], b[0..l], clean, mut o[0..k + l])
+    } else if n == m {
+        mul_halves(a, b, clean, mut o)
+    } else {
+        if !clean { zero_limbs(mut o) }
+        let i = 0u64
+        let part = Vec.filled<u64>(m * 2, 0)
+        while i < n {
+            let k = if n - i < m { n - i } else { m }
+            mul_limbs(b, a[i..i + k], i == 0, mut part.slice_mut(0, m + k))
+            add_to(part[0..trimmed(part[0..m + k])], mut o[i..n + m])
+            i += k
+        }
+    }
+}
+
+// The same for two numbers of one length, by Karatsuba's three products of half the length:
+// (a1 + a0) * (b1 + b0) - a1 * b1 - a0 * b0 = a1 * b0 + a0 * b1.
+fn mul_halves(a: [u64], b: [u64], clean: bool, mut o: [u64]) {
+    let n = a.len()
+    let h = (n + 1) >> 1
+    assert b.len() == n && o.len() == n * 2 && n > 3
+    mul_limbs(a[0..h], b[0..h], clean, mut o[0..h * 2])
+    mul_limbs(a[h..n], b[h..n], clean, mut o[h * 2..n * 2])
+    let p = Vec.filled<u64>(h + 1, 0)
+    let q = Vec.filled<u64>(h + 1, 0)
+    let k = add_limbs(a[0..h], a[h..n], mut p.slice_mut(0, h + 1))
+    let l = add_limbs(b[0..h], b[h..n], mut q.slice_mut(0, h + 1))
+    let mid = Vec.filled<u64>(k + l, 0)
+    mul_limbs(p[0..k], q[0..l], true, mut mid.slice_mut(0, k + l))
+    sub_from(o[0..trimmed(o[0..h * 2])], mut mid.slice_mut(0, k + l))
+    sub_from(o[h * 2..h * 2 + trimmed(o[h * 2..n * 2])], mut mid.slice_mut(0, k + l))
+    add_to(mid[0..trimmed(mid.view_of())], mut o[h..n * 2])
+}
+
+// Adds `a` to `o`, which has room for the sum.
+@overflow(wrap)
+fn add_to(a: [u64], mut o: [u64]) {
+    let n = a.len()
+    assert n <= o.len()
+    let c = false
+    let i = 0u64
+    while i < n {
+        let (s, d) = std.u64.carrying_add(o[i], a[i], c)
+        o[i] = s
+        c = d
+        i += 1
+    }
+    while c {
+        let s = o[i] + 1
+        o[i] = s
+        c = s == 0
+        i += 1
+    }
+}
+
+// Subtracts `a`, which is not above `o`, from it.
+@overflow(wrap)
+fn sub_from(a: [u64], mut o: [u64]) {
+    let n = a.len()
+    assert n <= o.len()
+    let c = false
+    let i = 0u64
+    while i < n {
+        let (s, d) = std.u64.borrowing_sub(o[i], a[i], c)
+        o[i] = s
+        c = d
+        i += 1
+    }
+    while c {
+        let x = o[i]
+        o[i] = x - 1
+        c = x == 0
+        i += 1
+    }
+}
+
+// Adds a * y to `o`, which is one limb longer than `a`. Its last limb is only set.
+@overflow(wrap)
+fn add_row(a: [u64], y: u64, mut o: [u64]) {
+    let n = a.len()
+    assert o.len() == n + 1
+    let c = 0u64
+    for i in 0..n {
+        // At most (2^64 - 1)^2 + 2 * (2^64 - 1), which is 2^128 - 1.
+        let p = std.u64.mul_wide(a[i], y)
+        // Only the second sum waits for the limb before.
+        let (s, c0) = std.u64.carrying_add(p.lo, o[i], false)
+        let high = p.hi + (if c0 { 1 } else { 0 })
+        let (t, c1) = std.u64.carrying_add(s, c, false)
+        o[i] = t
+        c = high + (if c1 { 1 } else { 0 })
+    }
+    o[n] = c
+}
+
+@overflow(wrap)
+fn and_limbs(a: [u64], b: [u64], mut o: [u64]) {
+    let n = o.len()
+    assert a.len() == n && b.len() == n
+    for i in 0..n {
+        o[i] = a[i] & b[i]
+    }
+}
+
+@overflow(wrap)
+fn or_limbs(a: [u64], b: [u64], mut o: [u64]) {
+    let n = o.len()
+    assert a.len() == n && b.len() == n
+    for i in 0..n {
+        o[i] = a[i] | b[i]
+    }
+}
+
+@overflow(wrap)
+fn xor_limbs(a: [u64], b: [u64], mut o: [u64]) {
+    let n = o.len()
+    assert a.len() == n && b.len() == n
+    for i in 0..n {
+        o[i] = a[i] ^ b[i]
+    }
+}
+
+// (2^128 - 1) / d - 2^64, for `d` with its highest bit set: long division by 32-bit digits,
+// of which each guess is at most 2 too high.
+@overflow(wrap)
+pub fn inverse_of(d: u64) -> u64 {
+    let d1 = d >> 32
+    let d0 = d & 4_294_967_295
+    // The number divided is ~d * 2^64 + 2^64 - 1.
+    let high = ~d
+    let q1 = high / d1
+    let r = high - q1 * d1
+    while q1 > 4_294_967_295 || q1 * d0 > ((r << 32) | 4_294_967_295) {
+        q1 -= 1
+        r += d1
+        if r > 4_294_967_295 { break }
+    }
+    let left = ((high << 32) | 4_294_967_295) - q1 * d
+    let q0 = left / d1
+    r = left - q0 * d1
+    while q0 > 4_294_967_295 || q0 * d0 > ((r << 32) | 4_294_967_295) {
+        q0 -= 1
+        r += d1
+        if r > 4_294_967_295 { break }
+    }
+    (q1 << 32) + q0
+}
+
+// Quotient and rest of u1 * 2^64 + u0 by `d`, where u1 < d, `d` has its highest bit set and
+// `v` is its inverse: algorithm 4 of Moeller and Granlund, "Improved division by invariant
+// integers".
+@overflow(wrap)
+@inline(always)
+pub fn div_two(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(v, u1)
+    let (low, c) = std.u64.carrying_add(p.lo, u0, false)
+    let q = p.hi + u1 + 1 + (if c { 1 } else { 0 })
+    let r = u0 - q * d
+    if r > low {
+        q -= 1
+        r += d
+    }
+    if r >= d { return (q + 1, r - d) }
+    (q, r)
+}
+
+// o = a / y, unless `o` is empty, and returns the rest. `y` is not 0.
+@overflow(wrap)
+pub fn div_by_limb(a: [u64], y: u64, mut o: [u64]) -> u64 {
+    let n = a.len()
+    let kept = o.len() != 0
+    assert n > 0 && (!kept || o.len() == n)
+    let shift = y.leading_zeros()
+    let d = y << shift
+    let v = inverse_of(d)
+    // The bits that `shift` moves out of a limb, also if it is 0.
+    let r = (a[n - 1] >> 1) >> (63 - shift)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let below = if i > 0 { (a[i - 1] >> 1) >> (63 - shift) } else { 0 }
+        let (q, left) = div_two(r, (a[i] << shift) | below, d, v)
+        if kept { o[i] = q }
+        r = left
+    }
+    r >> shift
+}
+
+// Leaves the rest of u / v in the lowest limbs of `u`, as many as `v` has, and the quotient in
+// those above: Knuth's algorithm D. Each step makes the limb 0 that its part of the quotient
+// then takes. `v` has two limbs or more, of the highest the highest bit is set, and that of `u`
+// is below it.
+@overflow(wrap)
+pub fn div_limbs(mut u: [u64], v: [u64]) {
+    let m = v.len()
+    assert m >= 2 && u.len() > m
+    let d = v[m - 1]
+    let e = v[m - 2]
+    let inverse = inverse_of(d)
+    let j = u.len() - m
+    while j > 0 {
+        j -= 1
+        let u1 = u[j + m]
+        let u0 = u[j + m - 1]
+        let below = u[j + m - 2]
+        // A guess from the highest limbs, at most 1 too high after the loop.
+        let guess = 18446744073709551615u64
+        let left = 0u64
+        let over = false
+        if u1 >= d {
+            assert u1 == d
+            left = u0 + d
+            over = left < u0
+        } else {
+            let g = div_two(u1, u0, d, inverse)
+            guess = g.0
+            left = g.1
+        }
+        while !over {
+            let p = std.u64.mul_wide(guess, e)
+            if p.hi < left || (p.hi == left && p.lo <= below) { break }
+            guess -= 1
+            left += d
+            over = left < d
+        }
+        if sub_row(v, guess, mut u[j..j + m + 1]) {
+            guess -= 1
+            add_back(v, mut u[j..j + m + 1])
+        }
+        u[j + m] = guess
+    }
+}
+
+// Subtracts a * y from `o`, which is one limb longer than `a`, and says whether that was less.
+@overflow(wrap)
+fn sub_row(a: [u64], y: u64, mut o: [u64]) -> bool {
+    let n = a.len()
+    assert o.len() == n + 1
+    let c = 0u64
+    for i in 0..n {
+        // a[i] * y + c is at most 2^128 - 2^64: where the high limb is 2^64 - 1, the low one is
+        // 0 and cannot borrow.
+        let p = std.u64.mul_wide(a[i], y)
+        let (low, c0) = std.u64.carrying_add(p.lo, c, false)
+        let (s, c1) = std.u64.borrowing_sub(o[i], low, false)
+        o[i] = s
+        c = p.hi + (if c0 { 1 } else { 0 }) + (if c1 { 1 } else { 0 })
+    }
+    let (s, less) = std.u64.borrowing_sub(o[n], c, false)
+    o[n] = s
+    less
+}
+
+// Adds `a` to `o`, which is one limb longer and has gone below 0.
+@overflow(wrap)
+fn add_back(a: [u64], mut o: [u64]) {
+    let n = a.len()
+    assert o.len() == n + 1
+    let c = false
+    for i in 0..n {
+        let (s, d) = std.u64.carrying_add(o[i], a[i], c)
+        o[i] = s
+        c = d
+    }
+    if c { o[n] += 1 }
+}
+
+// The two halves are converted by themselves, so this takes little longer than reading `a`.
+// That needs a shift, and BigInt.shl traps if the result has more than std.bigint.MAX_LIMBS limbs.
+pub fn big_of(a: [u64]) -> std.bigint.BigInt {
+    let n = a.len()
+    if n == 0 { return std.bigint.BigInt.zero() }
+    if n == 1 { return std.bigint.BigInt.from_u64(a[0]) }
+    let half = n >> 1
+    let high = std.bigint.BigInt.shl(big_of(a[half..n]), half * 64)
+    std.bigint.BigInt.add(high, big_of(a[0..half]))
+}
+
+// Sets `o` to the limbs of `x`, which has no more.
+pub fn limbs_of(x: std.bigint.BigInt, mut o: [u64]) {
+    let n = o.len()
+    if n == 0 { return }
+    if n == 1 {
+        o[0] = x.to_u64_wrapping()
+        return
+    }
+    let half = n >> 1
+    let high = std.bigint.BigInt.shr(x, half * 64)
+    let low = std.bigint.BigInt.sub(x, std.bigint.BigInt.shl(high, half * 64))
+    limbs_of(low, mut o[0..half])
+    limbs_of(high, mut o[half..n])
+}

@@ -1,0 +1,43 @@
+namespace leaner
+
+// The parser stores byte arrays as canonical lowercase hex, so they can
+// share the immutable string pool even when the bytes are not valid UTF-8.
+fn hex_value(ch: u8) -> u64 {
+    if ch <= '9' { (ch - '0').to_u64() } else { 10 + (ch - 'a').to_u64() }
+}
+
+pub fn byte_value(hex: str, index: u64) -> u64 {
+    let i = index * 2
+    16 * hex_value(hex.byte(i)) + hex_value(hex.byte(i + 1))
+}
+
+// ByteArray.data reduces to Array.mk (List.cons ... List.nil).
+pub fn TypeChecker.byte_array_data(mut tc: TypeChecker, env: Env, e: u32) -> u32 needs { Pages } fails { KernelError } {
+    let k = env.known
+    let hex = tc.es.lit_str_clone(env, e)
+    let empty: [u32; 0] = []
+    let zero: [u32; 1] = [LevelStore.mk_zero()]
+    for id in [k.array_mk, k.list_cons, k.list_nil, k.uint8_ty, k.uint8_of_nat] {
+        let _ = tc.lookup_decl(env, id)?
+    }
+    if !tc.native_op_enabled(env, k.uint8_of_nat) {
+        fail KernelError.make("InvalidPrimitive", "expected the standard UInt8.ofNat")
+    }
+    let ty = tc.es.mk_const(tc.ls, env, k.uint8_ty, empty)
+    let of_nat = tc.es.mk_const(tc.ls, env, k.uint8_of_nat, empty)
+    let cons = tc.es.mk_const(tc.ls, env, k.list_cons, zero)
+    let nil = tc.es.mk_const(tc.ls, env, k.list_nil, zero)
+    let mk = tc.es.mk_const(tc.ls, env, k.array_mk, zero)
+    let step = tc.es.mk_app(env, cons, ty)
+    let list = tc.es.mk_app(env, nil, ty)
+    let i = hex.len() / 2
+    while i > 0 {
+        i -= 1
+        let n = tc.es.mk_lit_nat_u64(byte_value(hex, i))
+        let b = tc.es.mk_app(env, of_nat, n)
+        let head = tc.es.mk_app(env, step, b)
+        list = tc.es.mk_app(env, head, list)
+    }
+    let array = tc.es.mk_app(env, mk, ty)
+    tc.es.mk_app(env, array, list)
+}

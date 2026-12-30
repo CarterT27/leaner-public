@@ -1,0 +1,1281 @@
+namespace leaner
+
+const EXPR_PROP_FLAGS: u8 = 12 // FLAG_HAS_FVAR | FLAG_HAS_PARAM_UNIV
+const DEDUP_INIT_CAP: u64 = 2048
+const OP_MEMO_THRESHOLD: u32 = 48
+
+// The seeds of the hashes, for loaded expressions in hash_base and for scratch ones in mk_*.
+const SEED_SORT: u64 = 0x243f6a8885a308d3
+const SEED_APP: u64 = 0x452821e638d01377
+const SEED_LAM: u64 = 0xbe5466cf34e90c6c
+const SEED_FORALL: u64 = 0xc0ac29b7c97c50dd
+const SEED_LET: u64 = 0x9216d5d98979fb1b
+const SEED_PROJ: u64 = 0xd1310ba698dfb5ac
+const SEED_NAT_SMALL: u64 = 0x13198a2e03707344
+const SEED_NAT_BIG: u64 = 0xa4093822299f31d0
+const SEED_STR: u64 = 0x082efa98ec4e6c89
+const SEED_BYTES: u64 = 0x4e67c6a7
+
+pub struct ExprStore {
+    pub base_len: u32, // the first id of a scratch expression
+    base_hash: Vec<u64>, // of the loaded expressions that needed one so far, else 0
+    todo: Vec<u32>, // of the walkers that make no terms
+    pairs: Vec<u64>,
+    pub scratch: Vec<ExprNode>,
+    pub scratch_us: Vec<u32>,
+    pub scratch_big_nats: Vec<std.bigint.BigInt>,
+    pub scratch_lit_strs: Vec<str>,
+    pub dedup_slots: Vec<u64>,
+    pub dedup_count: u64,
+    pub dedup_epoch: u32,
+    pub lift_memo: FlatMapU64U32,
+    pub op_memo: FlatMapU64U32,
+    pub op_use_memo: bool,
+    pub op_visits: u32,
+    pub alpha_seen: FlatSetU64,
+    pub subst_us_buf: Vec<u32>,
+}
+
+pub fn ExprStore.new(env: Env) -> ExprStore {
+    ExprStore {
+        base_len: expr_id(env.base_exprs.len()),
+        base_hash: [],
+        todo: [],
+        pairs: [],
+        scratch: Vec.with_capacity<ExprNode>(4096),
+        scratch_us: Vec.with_capacity<u32>(1024),
+        scratch_big_nats: [],
+        scratch_lit_strs: [],
+        dedup_slots: flat_zero_u64(DEDUP_INIT_CAP),
+        dedup_count: 0,
+        dedup_epoch: 1,
+        lift_memo: FlatMapU64U32.new(256, 16_384),
+        op_memo: FlatMapU64U32.new(512, 16_384),
+        op_use_memo: false,
+        op_visits: 0,
+        alpha_seen: FlatSetU64.new(256, 16_384),
+        subst_us_buf: Vec.with_capacity<u32>(64),
+    }
+}
+
+pub fn ExprStore.reset(mut es: ExprStore) {
+    if es.scratch.len() > 131_072 {
+        es.scratch = Vec.with_capacity<ExprNode>(4096)
+    } else {
+        es.scratch.clear()
+    }
+    if es.scratch_us.len() > 16_384 {
+        es.scratch_us = Vec.with_capacity<u32>(1024)
+    } else {
+        es.scratch_us.clear()
+    }
+    if es.scratch_big_nats.len() > 256 {
+        es.scratch_big_nats = []
+    } else {
+        es.scratch_big_nats.clear()
+    }
+    if es.scratch_lit_strs.len() > 256 {
+        es.scratch_lit_strs = []
+    } else {
+        es.scratch_lit_strs.clear()
+    }
+    if es.dedup_slots.len() > 131_072 || es.dedup_epoch == 4_294_967_295 {
+        es.dedup_slots = flat_zero_u64(DEDUP_INIT_CAP)
+        es.dedup_epoch = 1
+    } else {
+        es.dedup_epoch += 1
+    }
+    es.dedup_count = 0
+    es.lift_memo.reset()
+    es.op_memo.reset()
+    es.alpha_seen.reset()
+    es.subst_us_buf.clear()
+}
+
+fn ExprStore.dedup_rehash(mut es: ExprStore, new_cap: u64) {
+    let slots = flat_zero_u64(new_cap)
+    let mask = new_cap - 1
+    let count = 0u64
+    let n = es.scratch.len()
+    for i in 0..n {
+        let node = es.scratch[i]
+        if node.tag != EXPR_LIT_NAT_BIG && node.tag != EXPR_LIT_STR && node.tag != EXPR_LIT_BYTES {
+            let idx = flat_hash_u64(node.info) & mask
+            while slots[idx] != 0 {
+                idx = (idx + 1) & mask
+            }
+            slots[idx] = (1 << 32) | (i + 1)
+            count += 1
+        }
+    }
+    es.dedup_slots = move slots
+    es.dedup_count = count
+    es.dedup_epoch = 1
+}
+
+@inline(always)
+fn ExprStore.dedup_grow_if_needed(mut es: ExprStore) {
+    let cap = es.dedup_slots.len()
+    if (es.dedup_count + 1) * 3 > cap * 2 {
+        es.dedup_rehash(cap * 2)
+    }
+}
+
+@inline(always)
+pub fn ExprStore.get(es: ExprStore, env: Env, id: u32) -> ExprNode {
+    if id < es.base_len {
+        let e = env.base_exprs[expr_index(id.to_u64())]
+        e.raw_range = loaded_range(e)
+        e
+    } else {
+        es.scratch[expr_index((id - es.base_len).to_u64())]
+    }
+}
+
+// The hash of an expression, the same for all that are equal up to the names and
+// kinds of binders.
+@inline(always)
+pub fn ExprStore.hash_of(mut es: ExprStore, env: Env, id: u32) -> u64 {
+    if id >= es.base_len { return not_zero(es.scratch[expr_index((id - es.base_len).to_u64())].info) }
+    if es.base_hash.len() == 0 { es.base_hash = Vec.filled<u64>(expr_index(es.base_len.to_u64()), 0) }
+    let h = es.base_hash[expr_index(id.to_u64())]
+    if h != 0 { return h }
+    es.hash_base(env, id)
+}
+
+@inline(always)
+fn not_zero(h: u64) -> u64 { if h == 0 { 1 } else { h } }
+
+// Whether the hashes of two expressions are at hand and tell them apart.
+@inline(always)
+fn ExprStore.hashes_differ(es: ExprStore, e1: u32, n1: ExprNode, e2: u32, n2: ExprNode) -> bool {
+    let known = es.base_hash.len() != 0
+    let h1 = if e1 >= es.base_len { not_zero(n1.info) } else if known { es.base_hash[expr_index(e1.to_u64())] } else { 0 }
+    let h2 = if e2 >= es.base_len { not_zero(n2.info) } else if known { es.base_hash[expr_index(e2.to_u64())] } else { 0 }
+    h1 != h2 && h1 != 0 && h2 != 0
+}
+
+// Finds the hash of a loaded expression after those of its parts, without recursion:
+// it may be very deep.
+@overflow(wrap)
+@inline(never)
+fn ExprStore.hash_base(mut es: ExprStore, env: Env, id: u32) -> u64 {
+    let from = es.todo.len()
+    es.todo.push(id)
+    while es.todo.len() > from {
+        let e = es.todo[es.todo.len() - 1]
+        let n = env.base_exprs[expr_index(e.to_u64())]
+        let (x, y, z) = if n.tag == EXPR_APP {
+            (n.a, n.b, e)
+        } else if n.tag == EXPR_LAM || n.tag == EXPR_FORALL {
+            (n.b, n.c, e)
+        } else if n.tag == EXPR_LET {
+            (n.b, n.c, n.d)
+        } else if n.tag == EXPR_PROJ {
+            (n.c, e, e)
+        } else {
+            (e, e, e)
+        }
+        let hx = es.base_hash[expr_index(x.to_u64())]
+        let hy = es.base_hash[expr_index(y.to_u64())]
+        let hz = es.base_hash[expr_index(z.to_u64())]
+        let before = es.todo.len()
+        if x != e && hx == 0 { es.todo.push(x) }
+        if y != e && hy == 0 { es.todo.push(y) }
+        if z != e && hz == 0 { es.todo.push(z) }
+        if es.todo.len() > before { continue }
+        let h = 0u64
+        if n.tag == EXPR_APP {
+            h = hash_mix64(hash_mix64(SEED_APP, hx), hy)
+        } else if n.tag == EXPR_LAM {
+            h = hash_mix64(hash_mix64(SEED_LAM, hx), hy)
+        } else if n.tag == EXPR_FORALL {
+            h = hash_mix64(hash_mix64(SEED_FORALL, hx), hy)
+        } else if n.tag == EXPR_LET {
+            h = hash_mix64(hash_mix64(hash_mix64(SEED_LET, hx), hy), hz)
+        } else if n.tag == EXPR_PROJ {
+            h = hash_mix64(hash_mix64(SEED_PROJ, hash_u32_pair(n.a, n.b)), hx)
+        } else if n.tag == EXPR_SORT {
+            h = hash_mix64(SEED_SORT, env.base_levels[n.a.to_u64()].hash)
+        } else if n.tag == EXPR_CONST {
+            h = hash_u32_pair(EXPR_CONST.to_u32(), n.a)
+            for i in 0..n.c {
+                h = hash_mix64(h, env.base_levels[env.base_us_pool[(n.b + i).to_u64()].to_u64()].hash)
+            }
+        } else if n.tag == EXPR_LIT_NAT_SMALL {
+            h = hash_mix64(SEED_NAT_SMALL, unpack_u64(n.a, n.b))
+        } else if n.tag == EXPR_LIT_NAT_BIG {
+            let v = env.base_big_nats[n.a.to_u64()]
+            h = hash_mix64(SEED_NAT_BIG, hash_mix64(v.bit_len(), v.to_u64_wrapping()))
+        } else if n.tag == EXPR_LIT_STR {
+            h = hash_mix64(SEED_STR, expr_hash_str(env.base_lit_strs[n.a.to_u64()]))
+        } else if n.tag == EXPR_LIT_BYTES {
+            h = hash_mix64(SEED_BYTES, expr_hash_str(env.base_lit_strs[n.a.to_u64()]))
+        } else {
+            h = hash_u32_pair(n.tag.to_u32(), n.a)
+        }
+        es.base_hash[expr_index(e.to_u64())] = not_zero(h)
+        es.todo.truncate(before - 1)
+    }
+    es.base_hash[expr_index(id.to_u64())]
+}
+
+@inline(always)
+pub fn ExprStore.alloc(mut es: ExprStore, node: ExprNode) -> u32 {
+    let id = es.base_len + expr_id(es.scratch.len())
+    es.scratch.push(node)
+    id
+}
+
+pub fn ExprStore.alloc_dedup(mut es: ExprStore, node: ExprNode) -> u32 {
+    es.dedup_grow_if_needed()
+    let cap = es.dedup_slots.len()
+    let mask = cap - 1
+    let epoch = es.dedup_epoch
+    let epoch_hi = epoch.to_u64() << 32
+    let idx = flat_hash_u64(node.info) & mask
+    loop {
+        let entry = es.dedup_slots[idx]
+        if (entry >> 32).to_u32() != epoch {
+            let scratch_idx = es.scratch.len().to_u32()
+            es.scratch.push(node)
+            es.dedup_slots[idx] = epoch_hi | (scratch_idx.to_u64() + 1)
+            es.dedup_count += 1
+            return es.base_len + expr_id(scratch_idx.to_u64())
+        }
+        let cand_idx = (entry & 4_294_967_295) - 1
+        if es.scratch[cand_idx] == node {
+            return es.base_len + expr_id(cand_idx)
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@inline(always)
+pub fn ExprStore.const_us_at(es: ExprStore, env: Env, id: u32, idx: u32) -> u32 {
+    let n = es.get(env, id)
+    if id < es.base_len {
+        env.base_us_pool[(n.b + idx).to_u64()]
+    } else {
+        es.scratch_us[(n.b + idx).to_u64()]
+    }
+}
+
+pub fn ExprStore.copy_const_us(es: ExprStore, env: Env, id: u32, mut out: Vec<u32>) {
+    let n = es.get(env, id)
+    let len = n.c
+    let off = n.b
+    let i = 0u32
+    if id < es.base_len {
+        while i < len {
+            out.push(env.base_us_pool[(off + i).to_u64()])
+            i += 1
+        }
+    } else {
+        while i < len {
+            out.push(es.scratch_us[(off + i).to_u64()])
+            i += 1
+        }
+    }
+}
+
+pub fn ExprStore.lit_big_nat_clone(es: ExprStore, env: Env, id: u32) -> std.bigint.BigInt {
+    let n = es.get(env, id)
+    if id < es.base_len {
+        env.base_big_nats[n.a.to_u64()].clone()
+    } else {
+        es.scratch_big_nats[n.a.to_u64()].clone()
+    }
+}
+
+// The same for the literal that was made last, which must not be used again.
+pub fn ExprStore.take_big_nat(mut es: ExprStore, env: Env, id: u32) -> std.bigint.BigInt {
+    if id < es.base_len { return es.lit_big_nat_clone(env, id) }
+    let at = es.get(env, id).a.to_u64()
+    std.mem.replace(mut es.scratch_big_nats[at], std.bigint.BigInt.zero())
+}
+
+pub fn ExprStore.lit_str_clone(es: ExprStore, env: Env, id: u32) -> str {
+    let n = es.get(env, id)
+    if id < es.base_len {
+        env.base_lit_strs[n.a.to_u64()].clone()
+    } else {
+        es.scratch_lit_strs[n.a.to_u64()].clone()
+    }
+}
+
+fn lit_big_nat_eq(es: ExprStore, env: Env, id1: u32, id2: u32) -> bool {
+    let n1 = es.get(env, id1)
+    let n2 = es.get(env, id2)
+    let b1 = if id1 < es.base_len { env.base_big_nats[n1.a.to_u64()] } else { es.scratch_big_nats[n1.a.to_u64()] }
+    let b2 = if id2 < es.base_len { env.base_big_nats[n2.a.to_u64()] } else { es.scratch_big_nats[n2.a.to_u64()] }
+    b1 == b2
+}
+
+fn lit_str_eq(es: ExprStore, env: Env, id1: u32, id2: u32) -> bool {
+    let n1 = es.get(env, id1)
+    let n2 = es.get(env, id2)
+    let s1 = if id1 < es.base_len { env.base_lit_strs[n1.a.to_u64()] } else { es.scratch_lit_strs[n1.a.to_u64()] }
+    let s2 = if id2 < es.base_len { env.base_lit_strs[n2.a.to_u64()] } else { es.scratch_lit_strs[n2.a.to_u64()] }
+    s1 == s2
+}
+
+@inline(always)
+fn expr_dec_bvar_range(r: u32) -> u32 {
+    if r > 0 { r - 1 } else { 0 }
+}
+
+@overflow(wrap)
+fn expr_hash_str(s: str) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let len = s.len()
+    for i in 0..len {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+pub fn ExprStore.mk_bvar(mut es: ExprStore, idx: u32) -> u32 {
+    let h = hash_u32_pair(EXPR_BVAR.to_u32(), idx)
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_BVAR,
+        flags: 0,
+        arg: 0, shared: 0,
+        raw_range: idx.wrapping_add(1),
+        a: idx,
+        b: 0,
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_fvar(mut es: ExprStore, fvar_id: u32) -> u32 {
+    let h = hash_u32_pair(EXPR_FVAR.to_u32(), fvar_id)
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_FVAR,
+        flags: FLAG_HAS_FVAR,
+        arg: 0, shared: 0,
+        raw_range: 0,
+        a: fvar_id,
+        b: 0,
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_sort(mut es: ExprStore, ls: LevelStore, env: Env, lvl: u32) -> u32 {
+    let ln = ls.get(env, lvl)
+    let flags = if ln.has_param { FLAG_HAS_PARAM_UNIV } else { 0 }
+    let h = hash_mix64(SEED_SORT, ln.hash)
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_SORT,
+        flags,
+        arg: 0, shared: 0, raw_range: 0,
+        a: lvl,
+        b: 0,
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+@overflow(wrap)
+pub fn ExprStore.mk_const(mut es: ExprStore, ls: LevelStore, env: Env, name_id: u32, us: [u32]) -> u32 {
+    let len = us.len().to_u32()
+    let has_param = false
+    let h = hash_u32_pair(EXPR_CONST.to_u32(), name_id)
+    let n = us.len()
+    for i in 0..n {
+        let u = us[i]
+        let ln = ls.get(env, u)
+        if ln.has_param {
+            has_param = true
+        }
+        h = hash_mix64(h, ln.hash)
+    }
+    let flags = if has_param { FLAG_HAS_PARAM_UNIV } else { 0 }
+    es.dedup_grow_if_needed()
+    let cap = es.dedup_slots.len()
+    let mask = cap - 1
+    let epoch = es.dedup_epoch
+    let epoch_hi = epoch.to_u64() << 32
+    let idx = flat_hash_u64(h) & mask
+    loop {
+        let entry = es.dedup_slots[idx]
+        if (entry >> 32).to_u32() != epoch {
+            let off = es.scratch_us.len().to_u32()
+            for j in 0..n {
+                es.scratch_us.push(us[j])
+            }
+            let scratch_idx = es.scratch.len().to_u32()
+            es.scratch.push(ExprNode {
+                tag: EXPR_CONST,
+                flags,
+                arg: 0, shared: 0, raw_range: 0,
+                a: name_id,
+                b: off,
+                c: len,
+                d: 0,
+                info: h,
+            })
+            es.dedup_slots[idx] = epoch_hi | (scratch_idx.to_u64() + 1)
+            es.dedup_count += 1
+            return es.base_len + expr_id(scratch_idx.to_u64())
+        }
+        let cand_idx = (entry & 4_294_967_295) - 1
+        let cand = es.scratch[cand_idx]
+        if cand.tag == EXPR_CONST && cand.a == name_id && cand.c == len && cand.info == h && cand.flags == flags {
+            let eq = for k in 0..n {
+                let eu = es.scratch_us[cand.b.to_u64() + k]
+                if eu != us[k] && !ls.level_struct_eq(env, eu, us[k]) { break false }
+            } else { true }
+            if eq {
+                return es.base_len + expr_id(cand_idx)
+            }
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+pub fn ExprStore.mk_app(mut es: ExprStore, env: Env, fn_id: u32, arg_id: u32) -> u32 {
+    let nf = es.get(env, fn_id)
+    let na = es.get(env, arg_id)
+    let flags = (nf.flags | na.flags) & EXPR_PROP_FLAGS
+    let range = std.num.max(nf.raw_range, na.raw_range)
+    let h = hash_mix64(hash_mix64(SEED_APP, es.hash_of(env, fn_id)), es.hash_of(env, arg_id))
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_APP,
+        flags,
+        arg: 0, shared: 0, raw_range: range,
+        a: fn_id,
+        b: arg_id,
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_app_n(mut es: ExprStore, env: Env, head: u32, args: [u32]) -> u32 {
+    let cur = head
+    let n = args.len()
+    for i in 0..n {
+        cur = es.mk_app(env, cur, args[i])
+    }
+    cur
+}
+
+// With EXPR_LAM or EXPR_FORALL for `tag`.
+fn ExprStore.mk_binder(mut es: ExprStore, env: Env, tag: u8, name: u32, bi: u8, ty: u32, body: u32) -> u32 {
+    let nt = es.get(env, ty)
+    let nb = es.get(env, body)
+    let flags = (bi & BI_MASK) | ((nt.flags | nb.flags) & EXPR_PROP_FLAGS)
+    let range = std.num.max(nt.raw_range, expr_dec_bvar_range(nb.raw_range))
+    let seed = if tag == EXPR_LAM { SEED_LAM } else { SEED_FORALL }
+    let h = hash_mix64(hash_mix64(seed, es.hash_of(env, ty)), es.hash_of(env, body))
+    es.alloc_dedup(ExprNode {
+        tag,
+        flags,
+        arg: 0, shared: 0, raw_range: range,
+        a: name,
+        b: ty,
+        c: body,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_lam(mut es: ExprStore, env: Env, name: u32, bi: u8, ty: u32, body: u32) -> u32 {
+    es.mk_binder(env, EXPR_LAM, name, bi, ty, body)
+}
+
+pub fn ExprStore.mk_forall(mut es: ExprStore, env: Env, name: u32, bi: u8, ty: u32, body: u32) -> u32 {
+    es.mk_binder(env, EXPR_FORALL, name, bi, ty, body)
+}
+
+pub fn ExprStore.mk_let(mut es: ExprStore, env: Env, name: u32, ty: u32, val: u32, body: u32, nondep: bool) -> u32 {
+    let nt = es.get(env, ty)
+    let nv = es.get(env, val)
+    let nb = es.get(env, body)
+    let nd = if nondep { FLAG_NONDEP } else { 0 }
+    let flags = nd | ((nt.flags | nv.flags | nb.flags) & EXPR_PROP_FLAGS)
+    let range = std.num.max(std.num.max(nt.raw_range, nv.raw_range), expr_dec_bvar_range(nb.raw_range))
+    let h = hash_mix64(hash_mix64(hash_mix64(SEED_LET, es.hash_of(env, ty)), es.hash_of(env, val)), es.hash_of(env, body))
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_LET,
+        flags,
+        arg: 0, shared: 0, raw_range: range,
+        a: name,
+        b: ty,
+        c: val,
+        d: body,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_lit_nat_u64(mut es: ExprStore, v: u64) -> u32 {
+    let h = hash_mix64(SEED_NAT_SMALL, v)
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_LIT_NAT_SMALL,
+        flags: 0,
+        arg: 0, shared: 0,
+        raw_range: 0,
+        a: pack_u64_lo(v),
+        b: pack_u64_hi(v),
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_lit_nat_big(mut es: ExprStore, move v: std.bigint.BigInt) -> u32 {
+    let h = hash_mix64(SEED_NAT_BIG, hash_mix64(v.bit_len(), v.to_u64_wrapping()))
+    let idx = es.scratch_big_nats.len().to_u32()
+    es.scratch_big_nats.push(move v)
+    es.alloc(ExprNode {
+        tag: EXPR_LIT_NAT_BIG,
+        flags: 0,
+        arg: 0, shared: 0,
+        raw_range: 0,
+        a: idx,
+        b: 0,
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_lit_bytes(mut es: ExprStore, move s: str) -> u32 {
+    let h = hash_mix64(SEED_BYTES, expr_hash_str(s))
+    let idx = es.scratch_lit_strs.len().to_u32()
+    es.scratch_lit_strs.push(move s)
+    es.alloc(ExprNode {
+        tag: EXPR_LIT_BYTES,
+        flags: 0,
+        arg: 0, shared: 0,
+        raw_range: 0,
+        a: idx,
+        b: 0,
+        c: 0,
+        d: 0,
+        info: h,
+    })
+}
+
+pub fn ExprStore.mk_proj(mut es: ExprStore, env: Env, type_name: u32, idx: u32, struct_e: u32) -> u32 {
+    let ns = es.get(env, struct_e)
+    let flags = ns.flags & EXPR_PROP_FLAGS
+    let h = hash_mix64(hash_mix64(SEED_PROJ, hash_u32_pair(type_name, idx)), es.hash_of(env, struct_e))
+    es.alloc_dedup(ExprNode {
+        tag: EXPR_PROJ,
+        flags,
+        arg: 0, shared: 0, raw_range: ns.raw_range,
+        a: type_name,
+        b: idx,
+        c: struct_e,
+        d: 0,
+        info: h,
+    })
+}
+
+// The walkers below call themselves once for each level of a term, and a term can be
+// far deeper than the stack of a thread allows. This many levels down, where their
+// memo is in use, they stop: the parts of the rest are done first, from a list.
+const WALK_DEPTH: u32 = 500
+
+const PARTS_LIFT: u8 = 0
+const PARTS_INST: u8 = 1
+const PARTS_ABSTRACT: u8 = 2
+const PARTS_SUBST: u8 = 3
+
+// Puts a part of a term on `todo` by its memo key, unless its walker needs no memo
+// for it or has done it.
+fn ExprStore.push_undone(es: ExprStore, env: Env, kind: u8, e: u32, offset: u64, mut todo: Vec<u64>) {
+    let n = es.get(env, e)
+    let key = e.to_u64()
+    if kind == PARTS_SUBST {
+        if !expr_has_param_univ(n) || n.tag == EXPR_SORT || n.tag == EXPR_CONST { return }
+    } else {
+        if kind == PARTS_ABSTRACT {
+            if !expr_has_fvar(n) || n.tag == EXPR_FVAR { return }
+        } else if n.raw_range.to_u64() <= offset || n.tag == EXPR_BVAR {
+            return
+        }
+        key = (key << 32) | offset
+    }
+    let done = if kind == PARTS_LIFT { es.lift_memo.lookup(key) } else { es.op_memo.lookup(key) }
+    if done is .None { todo.push(key) }
+}
+
+// Takes the next term from `todo` that has all its parts done.
+fn ExprStore.next_whole(es: ExprStore, env: Env, kind: u8, mut todo: Vec<u64>) -> u64 {
+    loop {
+        let len = todo.len()
+        let key = todo[len - 1]
+        let offset = if kind == PARTS_SUBST { 0 } else { key & 4_294_967_295 }
+        let n = es.get(env, (if kind == PARTS_SUBST { key } else { key >> 32 }).to_u32())
+        if n.tag == EXPR_APP {
+            es.push_undone(env, kind, n.b, offset, mut todo)
+            es.push_undone(env, kind, n.a, offset, mut todo)
+        } else if n.tag == EXPR_LAM || n.tag == EXPR_FORALL {
+            es.push_undone(env, kind, n.c, offset + 1, mut todo)
+            es.push_undone(env, kind, n.b, offset, mut todo)
+        } else if n.tag == EXPR_LET {
+            es.push_undone(env, kind, n.d, offset + 1, mut todo)
+            es.push_undone(env, kind, n.c, offset, mut todo)
+            es.push_undone(env, kind, n.b, offset, mut todo)
+        } else if n.tag == EXPR_PROJ {
+            es.push_undone(env, kind, n.c, offset, mut todo)
+        }
+        if todo.len() == len {
+            todo.truncate(len - 1)
+            return key
+        }
+    }
+}
+
+// Puts the parts of a term on `todo`, the first one on top.
+pub fn push_parts(n: ExprNode, mut todo: Vec<u32>) {
+    if n.tag == EXPR_APP {
+        todo.push(n.b)
+        todo.push(n.a)
+    } else if n.tag == EXPR_LAM || n.tag == EXPR_FORALL {
+        todo.push(n.c)
+        todo.push(n.b)
+    } else if n.tag == EXPR_LET {
+        todo.push(n.d)
+        todo.push(n.c)
+        todo.push(n.b)
+    } else if n.tag == EXPR_PROJ {
+        todo.push(n.c)
+    }
+}
+
+// Takes the last one off.
+@inline(always)
+pub fn pop_u32(mut todo: Vec<u32>) -> u32 {
+    let at = todo.len() - 1
+    let e = todo[at]
+    todo.truncate(at)
+    e
+}
+
+@inline(always)
+fn pop_u64(mut todo: Vec<u64>) -> u64 {
+    let at = todo.len() - 1
+    let e = todo[at]
+    todo.truncate(at)
+    e
+}
+
+fn ExprStore.lift_rec(mut es: ExprStore, env: Env, e: u32, s: u32, d: u32, depth: u32) -> u32 {
+    let node = es.get(env, e)
+    if node.raw_range <= s {
+        return e
+    }
+    // The range of a variable is its index + 1, so past the test above its index is at least `s`.
+    if node.tag == EXPR_BVAR {
+        return es.mk_bvar(node.a + d)
+    }
+    let key = (e.to_u64() << 32) | s.to_u64()
+    if es.lift_memo.lookup(key) is .Some(cached) {
+        return cached
+    }
+    if depth == WALK_DEPTH { return es.lift_deep(env, key, d) }
+    let res = e
+    if node.tag == EXPR_APP {
+        let a2 = es.lift_rec(env, node.a, s, d, depth + 1)
+        let b2 = es.lift_rec(env, node.b, s, d, depth + 1)
+        if a2 != node.a || b2 != node.b {
+            res = es.mk_app(env, a2, b2)
+        }
+    } else if node.tag == EXPR_LAM || node.tag == EXPR_FORALL {
+        let t2 = es.lift_rec(env, node.b, s, d, depth + 1)
+        let b2 = es.lift_rec(env, node.c, s + 1, d, depth + 1)
+        if t2 != node.b || b2 != node.c {
+            res = es.mk_binder(env, node.tag, node.a, expr_binder_info(node), t2, b2)
+        }
+    } else if node.tag == EXPR_LET {
+        let t2 = es.lift_rec(env, node.b, s, d, depth + 1)
+        let v2 = es.lift_rec(env, node.c, s, d, depth + 1)
+        let b2 = es.lift_rec(env, node.d, s + 1, d, depth + 1)
+        if t2 != node.b || v2 != node.c || b2 != node.d {
+            let nondep = (node.flags & FLAG_NONDEP) != 0
+            res = es.mk_let(env, node.a, t2, v2, b2, nondep)
+        }
+    } else if node.tag == EXPR_PROJ {
+        let c2 = es.lift_rec(env, node.c, s, d, depth + 1)
+        if c2 != node.c {
+            res = es.mk_proj(env, node.a, node.b, c2)
+        }
+    }
+    es.lift_memo.insert(key, res)
+    res
+}
+
+@inline(never)
+fn ExprStore.lift_deep(mut es: ExprStore, env: Env, key: u64, d: u32) -> u32 {
+    let res = 0u32
+    let todo: Vec<u64> = []
+    todo.push(key)
+    while todo.len() > 0 {
+        let k = es.next_whole(env, PARTS_LIFT, mut todo)
+        let e = (k >> 32).to_u32()
+        let at = (k & 4_294_967_295).to_u32()
+        res = es.lift_rec(env, e, at, d, 0)
+    }
+    res
+}
+
+pub fn ExprStore.lift_loose_bvars(mut es: ExprStore, env: Env, e: u32, s: u32, d: u32) -> u32 {
+    if d == 0 {
+        return e
+    }
+    let node = es.get(env, e)
+    if node.raw_range <= s {
+        return e
+    }
+    if node.tag == EXPR_BVAR {
+        return es.mk_bvar(node.a + d)
+    }
+    es.lift_memo.reset()
+    es.lift_rec(env, e, s, d, 0)
+}
+
+fn ExprStore.inst_one_rec(mut es: ExprStore, env: Env, e: u32, subst: u32, offset: u32, depth: u32) -> u32 {
+    let node = es.get(env, e)
+    if node.raw_range <= offset {
+        return e
+    }
+    if node.tag == EXPR_BVAR {
+        let idx = node.a // at least `offset`, as in lift_rec
+        if idx == offset {
+            if offset > 0 && es.get(env, subst).raw_range > 0 {
+                return es.lift_loose_bvars(env, subst, 0, offset)
+            }
+            return subst
+        }
+        return es.mk_bvar(idx - 1)
+    }
+    let key = (e.to_u64() << 32) | offset.to_u64()
+    if es.op_use_memo {
+        if es.op_memo.lookup(key) is .Some(cached) {
+            return cached
+        }
+        if depth == WALK_DEPTH { return es.inst_one_deep(env, key, subst) }
+    } else {
+        es.op_visits += 1
+        if es.op_visits >= OP_MEMO_THRESHOLD {
+            es.op_memo.reset()
+            es.op_use_memo = true
+        }
+    }
+    let res = e
+    if node.tag == EXPR_APP {
+        let a2 = es.inst_one_rec(env, node.a, subst, offset, depth + 1)
+        let b2 = es.inst_one_rec(env, node.b, subst, offset, depth + 1)
+        if a2 != node.a || b2 != node.b {
+            res = es.mk_app(env, a2, b2)
+        }
+    } else if node.tag == EXPR_LAM || node.tag == EXPR_FORALL {
+        let t2 = es.inst_one_rec(env, node.b, subst, offset, depth + 1)
+        let b2 = es.inst_one_rec(env, node.c, subst, offset + 1, depth + 1)
+        if t2 != node.b || b2 != node.c {
+            res = es.mk_binder(env, node.tag, node.a, expr_binder_info(node), t2, b2)
+        }
+    } else if node.tag == EXPR_LET {
+        let t2 = es.inst_one_rec(env, node.b, subst, offset, depth + 1)
+        let v2 = es.inst_one_rec(env, node.c, subst, offset, depth + 1)
+        let b2 = es.inst_one_rec(env, node.d, subst, offset + 1, depth + 1)
+        if t2 != node.b || v2 != node.c || b2 != node.d {
+            let nondep = (node.flags & FLAG_NONDEP) != 0
+            res = es.mk_let(env, node.a, t2, v2, b2, nondep)
+        }
+    } else if node.tag == EXPR_PROJ {
+        let c2 = es.inst_one_rec(env, node.c, subst, offset, depth + 1)
+        if c2 != node.c {
+            res = es.mk_proj(env, node.a, node.b, c2)
+        }
+    }
+    if es.op_use_memo {
+        es.op_memo.insert(key, res)
+    }
+    res
+}
+
+@inline(never)
+fn ExprStore.inst_one_deep(mut es: ExprStore, env: Env, key: u64, subst: u32) -> u32 {
+    let res = 0u32
+    let todo: Vec<u64> = []
+    todo.push(key)
+    while todo.len() > 0 {
+        let k = es.next_whole(env, PARTS_INST, mut todo)
+        let e = (k >> 32).to_u32()
+        let at = (k & 4_294_967_295).to_u32()
+        res = es.inst_one_rec(env, e, subst, at, 0)
+    }
+    res
+}
+
+pub fn ExprStore.instantiate_one(mut es: ExprStore, env: Env, e: u32, subst: u32) -> u32 {
+    let node = es.get(env, e)
+    if node.raw_range == 0 {
+        return e
+    }
+    if node.tag == EXPR_BVAR {
+        return if node.a == 0 { subst } else { es.mk_bvar(node.a - 1) }
+    }
+    es.op_use_memo = false
+    es.op_visits = 0
+    es.inst_one_rec(env, e, subst, 0, 0)
+}
+
+fn ExprStore.inst_slice_rec(
+    mut es: ExprStore,
+    env: Env,
+    e: u32,
+    subst: [u32],
+    offset: u32,
+    depth: u32,
+) -> u32 {
+    let node = es.get(env, e)
+    if node.raw_range <= offset {
+        return e
+    }
+    let n = subst.len().to_u32()
+    if node.tag == EXPR_BVAR {
+        let rel = node.a - offset // no underflow, as in lift_rec
+        if rel >= n {
+            return es.mk_bvar(node.a - n)
+        }
+        let s_id = subst[(n - 1 - rel).to_u64()]
+        if offset > 0 && es.get(env, s_id).raw_range > 0 {
+            return es.lift_loose_bvars(env, s_id, 0, offset)
+        }
+        return s_id
+    }
+    let key = (e.to_u64() << 32) | offset.to_u64()
+    if es.op_use_memo {
+        if es.op_memo.lookup(key) is .Some(cached) {
+            return cached
+        }
+        if depth == WALK_DEPTH { return es.inst_slice_deep(env, key, subst) }
+    } else {
+        es.op_visits += 1
+        if es.op_visits >= OP_MEMO_THRESHOLD {
+            es.op_memo.reset()
+            es.op_use_memo = true
+        }
+    }
+    let res = e
+    if node.tag == EXPR_APP {
+        let a2 = es.inst_slice_rec(env, node.a, subst, offset, depth + 1)
+        let b2 = es.inst_slice_rec(env, node.b, subst, offset, depth + 1)
+        if a2 != node.a || b2 != node.b {
+            res = es.mk_app(env, a2, b2)
+        }
+    } else if node.tag == EXPR_LAM || node.tag == EXPR_FORALL {
+        let t2 = es.inst_slice_rec(env, node.b, subst, offset, depth + 1)
+        let b2 = es.inst_slice_rec(env, node.c, subst, offset + 1, depth + 1)
+        if t2 != node.b || b2 != node.c {
+            res = es.mk_binder(env, node.tag, node.a, expr_binder_info(node), t2, b2)
+        }
+    } else if node.tag == EXPR_LET {
+        let t2 = es.inst_slice_rec(env, node.b, subst, offset, depth + 1)
+        let v2 = es.inst_slice_rec(env, node.c, subst, offset, depth + 1)
+        let b2 = es.inst_slice_rec(env, node.d, subst, offset + 1, depth + 1)
+        if t2 != node.b || v2 != node.c || b2 != node.d {
+            let nondep = (node.flags & FLAG_NONDEP) != 0
+            res = es.mk_let(env, node.a, t2, v2, b2, nondep)
+        }
+    } else if node.tag == EXPR_PROJ {
+        let c2 = es.inst_slice_rec(env, node.c, subst, offset, depth + 1)
+        if c2 != node.c {
+            res = es.mk_proj(env, node.a, node.b, c2)
+        }
+    }
+    if es.op_use_memo {
+        es.op_memo.insert(key, res)
+    }
+    res
+}
+
+@inline(never)
+fn ExprStore.inst_slice_deep(mut es: ExprStore, env: Env, key: u64, subst: [u32]) -> u32 {
+    let res = 0u32
+    let todo: Vec<u64> = []
+    todo.push(key)
+    while todo.len() > 0 {
+        let k = es.next_whole(env, PARTS_INST, mut todo)
+        let e = (k >> 32).to_u32()
+        let at = (k & 4_294_967_295).to_u32()
+        res = es.inst_slice_rec(env, e, subst, at, 0)
+    }
+    res
+}
+
+pub fn ExprStore.instantiate_rev(mut es: ExprStore, env: Env, e: u32, subst: [u32]) -> u32 {
+    let slen = subst.len()
+    if slen == 0 || es.get(env, e).raw_range == 0 {
+        return e
+    }
+    if slen == 1 {
+        return es.instantiate_one(env, e, subst[0])
+    }
+    es.op_use_memo = false
+    es.op_visits = 0
+    es.inst_slice_rec(env, e, subst, 0, 0)
+}
+
+pub fn ExprStore.abstract_one(mut es: ExprStore, env: Env, e: u32, fvar_id: u32) -> u32 {
+    es.abstract_range(env, e, [fvar_id])
+}
+
+fn ExprStore.abs_range_rec(mut es: ExprStore, env: Env, e: u32, fvar_ids: [u32], offset: u32, depth: u32) -> u32 {
+    let node = es.get(env, e)
+    if !expr_has_fvar(node) {
+        return e
+    }
+    if node.tag == EXPR_FVAR {
+        let n = fvar_ids.len().to_u32()
+        let i = n
+        while i > 0 {
+            i -= 1
+            if fvar_ids[i.to_u64()] == node.a {
+                return es.mk_bvar(offset + (n - 1 - i))
+            }
+        }
+        return e
+    }
+    let key = (e.to_u64() << 32) | offset.to_u64()
+    if es.op_use_memo {
+        if es.op_memo.lookup(key) is .Some(cached) {
+            return cached
+        }
+        if depth == WALK_DEPTH { return es.abs_range_deep(env, key, fvar_ids) }
+    } else {
+        es.op_visits += 1
+        if es.op_visits >= OP_MEMO_THRESHOLD {
+            es.op_memo.reset()
+            es.op_use_memo = true
+        }
+    }
+    let res = e
+    if node.tag == EXPR_APP {
+        let a2 = es.abs_range_rec(env, node.a, fvar_ids, offset, depth + 1)
+        let b2 = es.abs_range_rec(env, node.b, fvar_ids, offset, depth + 1)
+        if a2 != node.a || b2 != node.b {
+            res = es.mk_app(env, a2, b2)
+        }
+    } else if node.tag == EXPR_LAM || node.tag == EXPR_FORALL {
+        let t2 = es.abs_range_rec(env, node.b, fvar_ids, offset, depth + 1)
+        let b2 = es.abs_range_rec(env, node.c, fvar_ids, offset + 1, depth + 1)
+        if t2 != node.b || b2 != node.c {
+            res = es.mk_binder(env, node.tag, node.a, expr_binder_info(node), t2, b2)
+        }
+    } else if node.tag == EXPR_LET {
+        let t2 = es.abs_range_rec(env, node.b, fvar_ids, offset, depth + 1)
+        let v2 = es.abs_range_rec(env, node.c, fvar_ids, offset, depth + 1)
+        let b2 = es.abs_range_rec(env, node.d, fvar_ids, offset + 1, depth + 1)
+        if t2 != node.b || v2 != node.c || b2 != node.d {
+            let nondep = (node.flags & FLAG_NONDEP) != 0
+            res = es.mk_let(env, node.a, t2, v2, b2, nondep)
+        }
+    } else if node.tag == EXPR_PROJ {
+        let c2 = es.abs_range_rec(env, node.c, fvar_ids, offset, depth + 1)
+        if c2 != node.c {
+            res = es.mk_proj(env, node.a, node.b, c2)
+        }
+    }
+    if es.op_use_memo {
+        es.op_memo.insert(key, res)
+    }
+    res
+}
+
+@inline(never)
+fn ExprStore.abs_range_deep(mut es: ExprStore, env: Env, key: u64, fvar_ids: [u32]) -> u32 {
+    let res = 0u32
+    let todo: Vec<u64> = []
+    todo.push(key)
+    while todo.len() > 0 {
+        let k = es.next_whole(env, PARTS_ABSTRACT, mut todo)
+        let e = (k >> 32).to_u32()
+        let at = (k & 4_294_967_295).to_u32()
+        res = es.abs_range_rec(env, e, fvar_ids, at, 0)
+    }
+    res
+}
+
+pub fn ExprStore.abstract_range(mut es: ExprStore, env: Env, e: u32, fvar_ids: [u32]) -> u32 {
+    if fvar_ids.len() == 0 || !expr_has_fvar(es.get(env, e)) {
+        return e
+    }
+    es.op_use_memo = false
+    es.op_visits = 0
+    es.abs_range_rec(env, e, fvar_ids, 0, 0)
+}
+
+fn ExprStore.subst_lp_rec(
+    mut es: ExprStore,
+    mut ls: LevelStore,
+    env: Env,
+    e: u32,
+    params: [u32],
+    subst: [u32],
+    depth: u32,
+) -> u32 {
+    let node = es.get(env, e)
+    if !expr_has_param_univ(node) {
+        return e
+    }
+    if node.tag == EXPR_SORT {
+        let l2 = ls.subst_params(env, node.a, params, subst)
+        return if l2 != node.a { es.mk_sort(ls, env, l2) } else { e }
+    }
+    if node.tag == EXPR_CONST {
+        let len = node.c
+        let changed = false
+        let base = es.subst_us_buf.len()
+        for i in 0..len {
+            let u = es.const_us_at(env, e, i)
+            let u2 = ls.subst_params(env, u, params, subst)
+            if u2 != u {
+                changed = true
+            }
+            es.subst_us_buf.push(u2)
+        }
+        let r = e
+        if changed {
+            let us = std.mem.replace(mut es.subst_us_buf, [])
+            r = es.mk_const(ls, env, node.a, us.view_of()[base..us.len()])
+            es.subst_us_buf = move us
+        }
+        es.subst_us_buf.truncate(base)
+        return r
+    }
+    let key = e.to_u64()
+    if es.op_use_memo {
+        if es.op_memo.lookup(key) is .Some(cached) {
+            return cached
+        }
+        if depth == WALK_DEPTH { return es.subst_lp_deep(mut ls, env, key, params, subst) }
+    } else {
+        es.op_visits += 1
+        if es.op_visits >= OP_MEMO_THRESHOLD {
+            es.op_memo.reset()
+            es.op_use_memo = true
+        }
+    }
+    let res = e
+    if node.tag == EXPR_APP {
+        let a2 = es.subst_lp_rec(mut ls, env, node.a, params, subst, depth + 1)
+        let b2 = es.subst_lp_rec(mut ls, env, node.b, params, subst, depth + 1)
+        if a2 != node.a || b2 != node.b {
+            res = es.mk_app(env, a2, b2)
+        }
+    } else if node.tag == EXPR_LAM || node.tag == EXPR_FORALL {
+        let t2 = es.subst_lp_rec(mut ls, env, node.b, params, subst, depth + 1)
+        let b2 = es.subst_lp_rec(mut ls, env, node.c, params, subst, depth + 1)
+        if t2 != node.b || b2 != node.c {
+            res = es.mk_binder(env, node.tag, node.a, expr_binder_info(node), t2, b2)
+        }
+    } else if node.tag == EXPR_LET {
+        let t2 = es.subst_lp_rec(mut ls, env, node.b, params, subst, depth + 1)
+        let v2 = es.subst_lp_rec(mut ls, env, node.c, params, subst, depth + 1)
+        let b2 = es.subst_lp_rec(mut ls, env, node.d, params, subst, depth + 1)
+        if t2 != node.b || v2 != node.c || b2 != node.d {
+            let nondep = (node.flags & FLAG_NONDEP) != 0
+            res = es.mk_let(env, node.a, t2, v2, b2, nondep)
+        }
+    } else if node.tag == EXPR_PROJ {
+        let c2 = es.subst_lp_rec(mut ls, env, node.c, params, subst, depth + 1)
+        if c2 != node.c {
+            res = es.mk_proj(env, node.a, node.b, c2)
+        }
+    }
+    if es.op_use_memo {
+        es.op_memo.insert(key, res)
+    }
+    res
+}
+
+@inline(never)
+fn ExprStore.subst_lp_deep(mut es: ExprStore, mut ls: LevelStore, env: Env, key: u64, params: [u32], subst: [u32]) -> u32 {
+    let res = 0u32
+    let todo: Vec<u64> = []
+    todo.push(key)
+    while todo.len() > 0 {
+        let k = es.next_whole(env, PARTS_SUBST, mut todo)
+        let e = k.to_u32()
+        res = es.subst_lp_rec(mut ls, env, e, params, subst, 0)
+    }
+    res
+}
+
+pub fn ExprStore.subst_level_params(
+    mut es: ExprStore,
+    mut ls: LevelStore,
+    env: Env,
+    e: u32,
+    params: [u32],
+    subst: [u32],
+) -> u32 {
+    if params.len() == 0 || !expr_has_param_univ(es.get(env, e)) {
+        return e
+    }
+    es.op_use_memo = false
+    es.op_visits = 0
+    es.subst_lp_rec(mut ls, env, e, params, subst, 0)
+}
+
+// Whether two terms without parts are equal. Alpha equality ignores the names, infos
+// and `nondep` of binders.
+fn ExprStore.leaves_eq(es: ExprStore, ls: LevelStore, env: Env, e1: u32, n1: ExprNode, e2: u32, n2: ExprNode) -> bool {
+    if n1.tag == EXPR_BVAR || n1.tag == EXPR_FVAR {
+        n1.a == n2.a
+    } else if n1.tag == EXPR_SORT {
+        ls.level_struct_eq(env, n1.a, n2.a)
+    } else if n1.tag == EXPR_LIT_NAT_SMALL {
+        n1.a == n2.a && n1.b == n2.b
+    } else if n1.tag == EXPR_LIT_NAT_BIG {
+        lit_big_nat_eq(es, env, e1, e2)
+    } else if n1.tag == EXPR_LIT_STR || n1.tag == EXPR_LIT_BYTES {
+        lit_str_eq(es, env, e1, e2)
+    } else {
+        if n1.a != n2.a || n1.c != n2.c {
+            return false
+        }
+        let len = n1.c
+        for i in 0..len {
+            let u1 = es.const_us_at(env, e1, i)
+            let u2 = es.const_us_at(env, e2, i)
+            if u1 != u2 && !ls.level_struct_eq(env, u1, u2) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+pub fn ExprStore.expr_alpha_eq_fast(mut es: ExprStore, ls: LevelStore, env: Env, e1: u32, e2: u32) -> bool {
+    if e1 == e2 {
+        return true
+    }
+    let seen = false
+    es.pairs.clear()
+    es.pairs.push((e1.to_u64() << 32) | e2.to_u64())
+    while es.pairs.len() > 0 {
+        let pair = pop_u64(mut es.pairs)
+        let x = (pair >> 32).to_u32()
+        let y = (pair & 4_294_967_295).to_u32()
+        if x == y { continue }
+        let n1 = es.get(env, x)
+        let n2 = es.get(env, y)
+        if n1.tag != n2.tag || n1.raw_range != n2.raw_range || es.hashes_differ(x, n1, y, n2) {
+            return false
+        }
+        let parts = n1.tag == EXPR_APP || n1.tag == EXPR_LAM || n1.tag == EXPR_FORALL
+            || n1.tag == EXPR_LET || n1.tag == EXPR_PROJ
+        if !parts {
+            if !es.leaves_eq(ls, env, x, n1, y, n2) { return false }
+            continue
+        }
+        // One pair that differs settles it, so a pair met before needs no second look.
+        if !seen {
+            seen = true
+            es.alpha_seen.reset()
+        }
+        let key = if x < y { (x.to_u64() << 32) | y.to_u64() } else { (y.to_u64() << 32) | x.to_u64() }
+        if es.alpha_seen.contains(key) { continue }
+        es.alpha_seen.insert(key)
+        if n1.tag == EXPR_APP {
+            es.pairs.push((n1.b.to_u64() << 32) | n2.b.to_u64())
+            es.pairs.push((n1.a.to_u64() << 32) | n2.a.to_u64())
+        } else if n1.tag == EXPR_PROJ {
+            if n1.a != n2.a || n1.b != n2.b { return false }
+            es.pairs.push((n1.c.to_u64() << 32) | n2.c.to_u64())
+        } else {
+            if n1.tag == EXPR_LET { es.pairs.push((n1.d.to_u64() << 32) | n2.d.to_u64()) }
+            es.pairs.push((n1.c.to_u64() << 32) | n2.c.to_u64())
+            es.pairs.push((n1.b.to_u64() << 32) | n2.b.to_u64())
+        }
+    }
+    true
+}
+
+// Whether the levels in this node, but not in its parts, use another parameter.
+fn ExprStore.node_undef_lp(es: ExprStore, ls: LevelStore, env: Env, e: u32, node: ExprNode, params: [u32]) -> bool {
+    if node.tag == EXPR_SORT {
+        return ls.has_undef_param(env, node.a, params)
+    }
+    if node.tag == EXPR_CONST {
+        let len = node.c
+        for i in 0..len {
+            if ls.has_undef_param(env, es.const_us_at(env, e, i), params) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn ExprStore.has_undef_level_param_fast(mut es: ExprStore, ls: LevelStore, env: Env, e: u32, params: [u32]) -> bool {
+    if !expr_has_param_univ(es.get(env, e)) {
+        return false
+    }
+    es.alpha_seen.reset()
+    es.todo.clear()
+    es.todo.push(e)
+    while es.todo.len() > 0 {
+        let x = pop_u32(mut es.todo)
+        let node = es.get(env, x)
+        if !expr_has_param_univ(node) || es.alpha_seen.contains(x.to_u64()) { continue }
+        es.alpha_seen.insert(x.to_u64())
+        if es.node_undef_lp(ls, env, x, node, params) { return true }
+        push_parts(node, mut es.todo)
+    }
+    false
+}
+
+@inline(always)
+pub fn ExprStore.peek_app_head(es: ExprStore, env: Env, e: u32) -> (u32, u64) {
+    let cur = e
+    let argc: u64 = 0
+    loop {
+        let n = es.get(env, cur)
+        if n.tag == EXPR_APP {
+            argc += 1
+            cur = n.a
+        } else {
+            break
+        }
+    }
+    (cur, argc)
+}
+
+pub fn ExprStore.unwind_app(es: ExprStore, env: Env, e: u32, mut args_out: Vec<u32>) -> u32 {
+    let start = args_out.len()
+    let cur = e
+    loop {
+        let n = es.get(env, cur)
+        if n.tag == EXPR_APP {
+            args_out.push(n.b)
+            cur = n.a
+        } else {
+            break
+        }
+    }
+    let end = args_out.len()
+    if end > start + 1 {
+        let lo = start
+        let hi = end - 1
+        while lo < hi {
+            args_out.swap(lo, hi)
+            lo += 1
+            hi -= 1
+        }
+    }
+    cur
+}

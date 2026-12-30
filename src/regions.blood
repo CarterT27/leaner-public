@@ -1,0 +1,867 @@
+namespace leaner
+
+// Several threads keep the expressions of a large export as lines at first: what the file
+// says about each, in 4 bytes for most (see short_line). They are made from that when they
+// are needed, at one of two kinds of places in base_exprs:
+//
+// - The export is divided into regions, some neighbouring pieces of the file each. A
+//   worker takes one after the other, and checks the declarations with a new TypeChecker
+//   and a new Hc. Before that, all expressions of the region go into the worker's `own`
+//   area, where those of the last region were. Most are of proofs, which nobody needs
+//   again.
+// - Any other expression goes into the area for `common` ones once some worker needs it,
+//   with all its parts. There it stays, and all workers use it. Its line is replaced by the
+//   place, so it is made once.
+//
+// So that nothing else can use an expression in these areas, env.decls and env.rec_rules
+// say NONE_U32 for theirs. Whoever wants the type or the value of a declaration has to ask
+// the worker's Window for it (see TypeChecker.type_of and Hc.type_id). What a new Hc takes
+// over from the last one is about nothing in the own area, see Hc.for_region. So no
+// expression can be read after its place was given to another.
+
+const LINE: u64 = 2 // numbers in `wide` for each line that did not fit into one
+const REGION_PIECES: u64 = 8
+// Ids have to fit into 28 bits: lines have that much room for one (NODE_ID, SHORT_MADE).
+const REGION_IDS: u64 = 0x10000000
+
+// What the lines say about the expressions, by id, see store_node. Several workers fill
+// this in, each for its own lines, and only read it once all are there.
+struct Lines {
+    short: Vec<std.sync.Atomic<u32>>,
+    packed: Vec<std.sync.Atomic<u64>>, // those that did not fit there, by numbers from a LineRoom
+    wide: Vec<std.sync.Atomic<u64>>, // LINE for each that did not fit there
+    // How many numbers of `packed` are taken, and how many lines are in `wide`. These are in a
+    // Vec for a reason: if a struct has an atomic number itself, whatever has the struct may
+    // change at any time, and the compiler reads each field again and again. With one in Env
+    // that took 0.7% more instructions for a single thread.
+    counts: Vec<std.sync.Atomic<u64>>,
+    used: Vec<std.sync.Atomic<u64>>, // one bit for each expression: whether another one has it as a part
+    shared: Vec<std.sync.Atomic<u64>>, // whether that is so more than once
+}
+
+// Numbers of lines in Lines.packed that one worker has taken for itself. And what goes into
+// Lines.used and Lines.shared, for the expressions from 64 * `word` on: most parts are of the
+// piece that is being read. Marking these here and giving them to all at once (give_uses)
+// takes one atomic operation for 64 expressions and not one or two for each. The two are
+// empty if nobody calls give_uses; then every mark is made at once.
+struct LineRoom { at: u64, end: u64, word: u64, used: Vec<u64>, shared: Vec<u64> }
+
+const LINE_ROOM: u64 = 4096
+const USE_WORDS: u64 = 1024
+
+fn LineRoom.new() -> LineRoom {
+    LineRoom { at: 0, end: 0, word: 0, used: [], shared: [] }
+}
+
+// Collects from now on the marks of expression `id` and those after it.
+fn LineRoom.collect_uses(mut r: LineRoom, t: Lines, id: u64) {
+    if r.used.len() == 0 {
+        r.used = Vec.filled<u64>(USE_WORDS, 0)
+        r.shared = Vec.filled<u64>(USE_WORDS, 0)
+    }
+    r.give_uses(t)
+    r.word = id >> 6
+}
+
+// The same marks as if mark_use had been called for each.
+@inline(never)
+fn LineRoom.give_uses(mut r: LineRoom, t: Lines) {
+    for i in 0..r.used.len() {
+        let new = r.used[i]
+        if new != 0 {
+            // These were marked before, by whoever it was.
+            let twice = r.shared[i] | (set_bits(t.used, r.word + i, new) & new)
+            if twice != 0 { let _ = set_bits(t.shared, r.word + i, twice) }
+            r.used[i] = 0
+            r.shared[i] = 0
+        }
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn LineRoom.mark(mut r: LineRoom, t: Lines, id: u64) {
+    let i = (id >> 6) - r.word
+    if i < r.used.len() && i < r.shared.len() {
+        let bit = 1 << (id & 63)
+        let before = r.used[i]
+        r.used[i] = before | bit
+        r.shared[i] |= before & bit
+    } else {
+        mark_use(t.used, t.shared, id)
+    }
+}
+const PACKS: u64 = 0 // in Lines.counts
+const WIDES: u64 = 1
+
+// For that many lines at most, and as many workers. False from Lines.set if there are more.
+fn Lines.new(rows: u64, workers: u64) -> Lines {
+    Lines {
+        short: Vec.zeroed_atomic_u32(rows), packed: Vec.zeroed_atomic_u64(rows + (workers + 2) * LINE_ROOM),
+        wide: Vec.zeroed_atomic_u64(rows * LINE), counts: Vec.zeroed_atomic_u64(2),
+        used: Vec.zeroed_atomic_u64(rows / 64 + 1), shared: Vec.zeroed_atomic_u64(rows / 64 + 1),
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn Lines.set(t: Lines, mut room: LineRoom, id: u64, line: u64, more: u64) -> bool {
+    let s = short_line(id, line, more)
+    if s == SHORT_PACKED {
+        if room.at == room.end {
+            room.at = take(t.counts, PACKS, LINE_ROOM)
+            room.end = room.at + LINE_ROOM
+        }
+        let v = pack_line(line, more)
+        if v == LINE_WIDE { v = t.set_wide(line, more) }
+        // Only if ids are used more than once.
+        if v == NOT_THERE || room.at >= t.packed.len() { return false }
+        store_at(t.packed, room.at, v)
+        s = SHORT_PACKED | (room.at << 4)
+        room.at += 1
+    }
+    store_at_u32(t.short, id, s.to_u32())
+    let p = line_parts(line, more)
+    if p.x != NOT_THERE { room.mark(t, p.x) }
+    if p.y != NOT_THERE { room.mark(t, p.y) }
+    if p.z != NOT_THERE { room.mark(t, p.z) }
+    true
+}
+
+// NOT_THERE if there is no room.
+@inline(never)
+fn Lines.set_wide(t: Lines, line: u64, more: u64) -> u64 {
+    let k = take(t.counts, WIDES, 1)
+    if k >= t.wide.len() / LINE { return NOT_THERE }
+    store_at(t.wide, k * LINE, line)
+    store_at(t.wide, k * LINE + 1, more)
+    LINE_WIDE | (k << 4)
+}
+
+@derive(Copy)
+struct Region {
+    first: u64, // its expressions, numbered as in the file
+    after: u64,
+    decls: u64, // its declarations
+    decls_end: u64,
+}
+
+pub struct Regions {
+    lines: Lines,
+    bases: Vec<PieceBase>,
+    list: Vec<Region>, // none if all expressions are in base_exprs
+    // The expressions as numbered in the file, or NONE_U32: by declaration its type and
+    // its value, and what each rule of a recursor gives.
+    types: Vec<u32>,
+    values: Vec<u32>,
+    rules: Vec<u32>,
+    // Where the types and values are, if they are common ones that have been made: one more
+    // than the place, or 0. For declaration `d` at 2 * d and after that.
+    known: Vec<std.sync.Atomic<u32>>,
+    total: u64,
+    owns: u64, // the number of own areas, which come first in base_exprs
+    own_room: u64,
+    common: u64, // how many places follow for those that all workers use: as many as can be needed
+    next: Vec<std.sync.Atomic<u64>>, // one number: the first place for common expressions that no worker has
+    poison: bool,
+}
+
+pub fn Regions.none() -> Regions {
+    Regions {
+        lines: Lines {
+            short: [], packed: [], wide: [], counts: [],
+            used: [], shared: [],
+        },
+        bases: [], list: [], types: [], values: [], rules: [], known: [],
+        total: 0, owns: 0, own_room: 0, common: 0, next: [], poison: false,
+    }
+}
+
+// Stops the program if this does not hold.
+@inline(always)
+fn must(holds: bool) requires holds {}
+
+@inline(always)
+fn load_at(xs: [std.sync.Atomic<u64>], i: u64) -> u64 { xs[i].load(.Relaxed) }
+
+@inline(always)
+fn store_at(xs: [std.sync.Atomic<u64>], i: u64, v: u64) { xs[i].store(v, .Relaxed) }
+
+// Adds `n` to number `i`, and gives what it was.
+@inline(always)
+fn take(xs: [std.sync.Atomic<u64>], i: u64, n: u64) -> u64 { xs[i].fetch_add(n, .Relaxed) }
+
+// Adds `bits` to number `i`, and gives what it was.
+@inline(always)
+fn set_bits(xs: [std.sync.Atomic<u64>], i: u64, bits: u64) -> u64 { xs[i].fetch_or(bits, .Relaxed) }
+
+@inline(always)
+fn acquire_at_u32(xs: [std.sync.Atomic<u32>], i: u64) -> u64 { xs[i].load(.Acquire).to_u64() }
+
+@inline(always)
+fn store_at_u32(xs: [std.sync.Atomic<u32>], i: u64, v: u32) { xs[i].store(v, .Relaxed) }
+
+@inline(always)
+fn has_bit(bits: [std.sync.Atomic<u64>], id: u64) -> bool {
+    ((bits[id >> 6].load(.Relaxed) >> (id & 63)) & 1) != 0
+}
+
+@inline(always)
+fn mark_use(used: [std.sync.Atomic<u64>], shared: [std.sync.Atomic<u64>], id: u64) {
+    let bit = 1 << (id & 63)
+    if !has_bit(used, id) && (used[id >> 6].fetch_or(bit, .Relaxed) & bit) == 0 { return }
+    if !has_bit(shared, id) { let _ = shared[id >> 6].fetch_or(bit, .Relaxed) }
+}
+
+// Up to three parts of an expression, NOT_THERE for each that there is not.
+@derive(Copy)
+struct Parts { x: u64, y: u64, z: u64 }
+
+@inline(always)
+fn line_parts(line: u64, more: u64) -> Parts {
+    let tag = node_tag(line)
+    if tag == EXPR_APP {
+        Parts { x: node_a(line), y: line >> 32, z: NOT_THERE }
+    } else if tag == EXPR_LAM || tag == EXPR_FORALL {
+        Parts { x: line >> 32, y: more & NODE_ID, z: NOT_THERE }
+    } else if tag == EXPR_LET {
+        Parts { x: line >> 32, y: more & NODE_ID, z: (more >> 28) & NODE_ID }
+    } else if tag == EXPR_PROJ {
+        Parts { x: more & NODE_ID, y: NOT_THERE, z: NOT_THERE }
+    } else {
+        Parts { x: NOT_THERE, y: NOT_THERE, z: NOT_THERE }
+    }
+}
+
+// Divides the pieces into regions. They get smaller towards the end, where a worker that
+// is still busy would leave the others idle.
+fn plan_regions(bases: [PieceBase], total: u64, decls: u64, threads: u64) -> Vec<Region> {
+    let out: Vec<Region> = []
+    // Each region has its cost, so there are not many times more than for the largest exports.
+    let least = 1 + bases.len() / 8192
+    let i = 0u64
+    while i < bases.len() {
+        let n = (bases.len() - i) / (threads * 2)
+        n = std.num.clamp(n, least, if least > REGION_PIECES { least } else { REGION_PIECES })
+        let j = i + n
+        let last = j >= bases.len()
+        out.push(Region {
+            first: bases[i].first,
+            after: if last { total } else { bases[j].first },
+            decls: bases[i].decls,
+            decls_end: if last { decls } else { bases[j].decls },
+        })
+        i = j
+    }
+    out
+}
+
+// Most expressions are applications and binders, with one part that comes just before and
+// another that may be far away. For these, a line of 32 bits: the lowest 4 say which of the
+// forms below it is, then come two fields. A part is given by how far before the expression
+// it is, or else, if that is at the beginning of the file, by its id. For the others the
+// number is where the line is in Lines.packed.
+// Of 4 forms, 3 are for the kinds of binders, the last for a body that is not just before.
+const SHORT_LAM: u64 = 5
+const SHORT_FORALL: u64 = 9
+const SHORT_MADE: u64 = 14 // see Lines.made
+const SHORT_PACKED: u64 = 15
+
+@overflow(wrap)
+@inline(always)
+fn short_line(id: u64, line: u64, more: u64) -> u64 {
+    let tag = node_tag(line)
+    if tag == EXPR_APP {
+        let a = node_a(line)
+        let b = line >> 32
+        let x = id - a
+        let y = id - b
+        if x < 4 {
+            if y < 0x4000000 { return (x << 4) | (y << 6) }
+            if b < 0x4000000 { return 1 | (x << 4) | (b << 6) }
+        }
+        if y < 4 {
+            if x < 0x4000000 { return 2 | (y << 4) | (x << 6) }
+            if a < 0x4000000 { return 3 | (y << 4) | (a << 6) }
+        }
+        if x < 0x8000 && y < 0x2000 { return 4 | (y << 4) | (x << 17) }
+        return SHORT_PACKED
+    }
+    if tag == EXPR_LAM || tag == EXPR_FORALL {
+        let x = id - (line >> 32)
+        let y = id - (more & NODE_ID)
+        let kind = more >> 56
+        let form = if tag == EXPR_LAM { SHORT_LAM } else { SHORT_FORALL }
+        if y < 4 && x < 0x4000000 && kind < 3 { return (form + kind) | (y << 4) | (x << 6) }
+        if kind == 0 && y < 0x8000 && x < 0x2000 { return (form + 3) | (y << 4) | (x << 19) }
+    }
+    SHORT_PACKED
+}
+
+// Line `id`, for which `v` was found in Lines.short. It must not say SHORT_MADE.
+@overflow(wrap)
+@inline(always)
+fn Lines.read(t: Lines, id: u64, v: u64) -> Line {
+    let form = v & 15
+    let y = id - ((v >> 4) & 3)
+    let far = v >> 6
+    if form == 0 { return Line { line: EXPR_APP.to_u64() | (y << 4) | ((id - far) << 32), more: 0 } }
+    if form == 2 { return Line { line: EXPR_APP.to_u64() | ((id - far) << 4) | (y << 32), more: 0 } }
+    if form == SHORT_PACKED { return t.unpack(load_at(t.packed, v >> 4)) }
+    if form == 1 { return Line { line: EXPR_APP.to_u64() | (y << 4) | (far << 32), more: 0 } }
+    if form == 3 { return Line { line: EXPR_APP.to_u64() | (far << 4) | (y << 32), more: 0 } }
+    if form == 4 {
+        return Line { line: EXPR_APP.to_u64() | ((id - (v >> 17)) << 4) | ((id - ((v >> 4) & 0x1fff)) << 32), more: 0 }
+    }
+    let tag = if form < SHORT_FORALL { EXPR_LAM.to_u64() } else { EXPR_FORALL.to_u64() }
+    let kind = if form < SHORT_FORALL { form - SHORT_LAM } else { form - SHORT_FORALL }
+    if kind == 3 { return Line { line: tag | ((id - (v >> 19)) << 32), more: id - ((v >> 4) & 0x7fff) } }
+    Line { line: tag | ((id - far) << 32), more: y | (kind << 56) }
+}
+
+// Any line in one number of 64 bits, or LINE_WIDE if it does not fit. The name of a binder is
+// left out: nothing depends on it.
+const LINE_WIDE: u64 = 15 // no kind of expression
+
+@overflow(wrap)
+@inline(always)
+fn pack_line(line: u64, more: u64) -> u64 {
+    let tag = node_tag(line)
+    if tag == EXPR_LAM || tag == EXPR_FORALL {
+        return tag.to_u64() | ((line >> 32) << 4) | ((more & NODE_ID) << 32) | ((more >> 56) << 60)
+    }
+    if tag == EXPR_PROJ {
+        if (line >> 36) != 0 || (more >> 28) != 0 { return LINE_WIDE }
+        return (line & 0xffffffff) | (more << 32) | ((line >> 32) << 60)
+    }
+    if tag == EXPR_CONST {
+        if (line >> 54) != 0 || (more >> 10) != 0 { return LINE_WIDE }
+        return line | (more << 54)
+    }
+    if tag == EXPR_LET || more != 0 || (line >> 60) != 0 { return LINE_WIDE }
+    line
+}
+
+@derive(Copy, std.Eq)
+struct Line { line: u64, more: u64 }
+
+// The line with these parts, which must fit: 28 bits for `a`, `c` and `d`, and 32 for `b`.
+@overflow(wrap)
+@inline(always)
+fn Line.of(tag: u8, a: u64, b: u64, c: u64, d: u64, flags: u64) -> Line {
+    Line { line: tag.to_u64() | (a << 4) | (b << 32), more: c | (d << 28) | (flags << 56) }
+}
+
+@overflow(wrap)
+@inline(always)
+fn Lines.unpack(t: Lines, v: u64) -> Line {
+    let tag = node_tag(v)
+    if tag == EXPR_LAM || tag == EXPR_FORALL {
+        Line { line: tag.to_u64() | (node_a(v) << 32), more: ((v >> 32) & NODE_ID) | ((v >> 60) << 56) }
+    } else if tag == EXPR_PROJ {
+        Line { line: (v & 0xffffffff) | ((v >> 60) << 32), more: (v >> 32) & NODE_ID }
+    } else if tag == EXPR_CONST {
+        Line { line: v & 0x3fffffffffffff, more: v >> 54 }
+    } else if tag.to_u64() == LINE_WIDE {
+        let k = v >> 4
+        Line { line: load_at(t.wide, k * LINE), more: load_at(t.wide, k * LINE + 1) }
+    } else {
+        Line { line: v, more: 0 }
+    }
+}
+
+// The regions of the export in `env`, of which nothing but the lines is in memory. From
+// here on its declarations have no expressions.
+fn Regions.make(
+    mut env: Env, move lines: Lines, move bases: Vec<PieceBase>, total: u64, threads: u64, poison: bool,
+) -> Regions {
+    let list = plan_regions(bases, total, env.decls.len(), threads)
+    let types = Vec.with_capacity<u32>(env.decls.len())
+    let values = Vec.with_capacity<u32>(env.decls.len())
+    for i in 0..env.decls.len() {
+        types.push(env.decls[i].type_expr)
+        values.push(env.decls[i].value_expr)
+        env.decls[i].type_expr = NONE_U32
+        env.decls[i].value_expr = NONE_U32
+    }
+    let rules = Vec.with_capacity<u32>(env.rec_rules.len())
+    for i in 0..env.rec_rules.len() {
+        rules.push(env.rec_rules[i].rhs)
+        env.rec_rules[i].rhs = NONE_U32
+    }
+    Regions {
+        lines: Lines { used: [], ..move lines }, bases: move bases, list: move list, types: move types, values: move values, rules: move rules,
+        known: Vec.zeroed_atomic_u32(env.decls.len() * 2),
+        total, owns: 0, own_room: 0, common: 0, next: Vec.zeroed_atomic_u64(1), poison,
+    }
+}
+
+// The piece that expression `id` is from.
+fn piece_of(bases: [PieceBase], id: u64) -> u64 {
+    std.slice.partition_point(bases, { b => b.first <= id }) - 1
+}
+
+// Decides on the size of the areas. False if there are not enough ids.
+fn Regions.place(mut g: Regions, workers: u64) -> bool {
+    let most = 1u64
+    for r in g.list.view_of() { most = std.num.max(most, r.after - r.first) }
+    // With `poison` each region has its own area, so that none is used twice.
+    g.owns = if g.poison { g.list.len() } else { workers }
+    g.own_room = most
+    // Each is made once, and each window leaves less than a CHUNK unused. All workers have
+    // one to look at the inductive types and one to check, and a few are for what is done
+    // by one thread before.
+    g.common = g.total + (workers * 2 + 8) * CHUNK
+    store_at(g.next, 0, g.owns * most)
+    REGION_IDS / g.owns > most && REGION_IDS - g.owns * most >= g.common
+}
+
+// What the lines take in memory.
+pub fn Regions.lines_bytes(g: Regions) -> u64 {
+    g.total * 4 + load_at(g.lines.counts, PACKS) * 8 + load_at(g.lines.counts, WIDES) * LINE * 8 + g.total / 8
+}
+
+// How many expressions the areas have room for.
+fn Regions.places(g: Regions) -> u64 { g.owns * g.own_room + g.common }
+
+// How many expressions the export has.
+pub fn Env.expr_count(env: Env) -> u64 {
+    if env.regions.list.len() > 0 { env.regions.total } else { env.base_exprs.len() }
+}
+
+// ---------------------------------------------------------------------------
+// Making expressions
+
+// So many are written to their places at a time. They stay in the fastest cache until then.
+const RUN: u64 = 512
+
+// New expressions that have not been written to their places yet. The first is for `at`.
+struct Batch { at: u64, out: Vec<ExprNode> }
+
+// `id` is a place here.
+@overflow(wrap)
+@inline(always)
+fn Batch.part(b: Batch, env: Env, id: u32) -> ExprNode {
+    let i = id.to_u64() - b.at
+    if i < b.out.len() { b.out[i] } else { env.base_exprs[id.to_u64()] }
+}
+
+pub struct Window {
+    pub on: bool, // whether there are regions
+    // The own area, and the region that is there, or nothing. Expressions from `first` to
+    // `filled` have been made, the others are when a declaration needs them. So they are
+    // still in the cache when it is checked.
+    own: u64,
+    first: u64,
+    filled: u64,
+    after: u64,
+    piece: u64, // the one with expression `filled`
+    decls: u64,
+    decls_end: u64,
+    pub old_decls: u64, // the declarations of the region before
+    pub old_decls_end: u64,
+    // Places for common expressions that this worker has taken for itself.
+    at: u64,
+    end: u64,
+    one: Batch,
+    run: Batch,
+    todo: Vec<u32>,
+}
+
+pub fn Window.none() -> Window {
+    Window {
+        on: false, own: 0, first: 0, filled: 0, after: 0, piece: 0, decls: 0, decls_end: 0, old_decls: 0, old_decls_end: 0,
+        at: 0, end: 0, one: Batch { at: 0, out: [] }, run: Batch { at: 0, out: [] }, todo: [],
+    }
+}
+
+pub fn Window.new(env: Env) -> Window {
+    let w = Window.none()
+    w.on = env.regions.list.len() > 0
+    w
+}
+
+// Gives the window from `b` to `a` if it is there.
+@inline(always)
+pub fn pass_window(mut a: Window, mut b: Window) {
+    if b.on { std.mem.swap(mut a, mut b) }
+}
+
+// How many places for common expressions a worker takes at a time.
+const CHUNK: u64 = 4096
+
+// Where common expression `id` of the file is, or NONE_U32 if it has not been made. Once it
+// has, that takes the place of its line. The worker that made it has written it and its
+// parts before it said so.
+@inline(always)
+fn Lines.made(t: Lines, id: u64) -> u32 {
+    let v = acquire_at_u32(t.short, id)
+    if (v & 15) == SHORT_MADE { (v >> 4).to_u32() } else { NONE_U32 }
+}
+
+// Writes `made` over the line, unless it is no longer `v`.
+@inline(always)
+fn replace_at(xs: [std.sync.Atomic<u32>], id: u64, v: u32, made: u32) -> bool {
+    let (_, done) = xs[id].compare_exchange(v, made, .AcqRel, .Acquire)
+    done
+}
+
+// The place that expression `id` of the file has for this worker. If it is nowhere, it is made.
+@overflow(wrap)
+@inline(always)
+fn Window.here(mut w: Window, env: Env, id: u64) -> u32 needs { Pages } {
+    if id - w.first < w.after - w.first {
+        if id >= w.filled { w.fill_to(env, id + 1) }
+        return (w.own + (id - w.first)).to_u32()
+    }
+    let e = env.regions.lines.made(id)
+    if e != NONE_U32 { e } else { w.make(env, id) }
+}
+
+// Makes the common expression `id` of the file, and all its parts that are not there.
+@inline(never)
+fn Window.make(mut w: Window, env: Env, id: u64) -> u32 needs { Pages } {
+    must(w.on && id < env.regions.total)
+    w.todo.clear()
+    w.todo.push(id.to_u32())
+    let place = NONE_U32
+    while w.todo.len() > 0 {
+        let x = w.todo[w.todo.len() - 1].to_u64()
+        let v = acquire_at_u32(env.regions.lines.short, x)
+        if (v & 15) == SHORT_MADE {
+            place = (v >> 4).to_u32()
+            w.todo.truncate(w.todo.len() - 1)
+            continue
+        }
+        let l = env.regions.lines.read(x, v)
+        let p = line_parts(l.line, l.more)
+        // Parts have smaller numbers, so this comes to an end.
+        let n = w.todo.len()
+        let q = Parts { x: w.part_made(env, p.x), y: w.part_made(env, p.y), z: w.part_made(env, p.z) }
+        if w.todo.len() > n { continue }
+        if w.at == w.end {
+            w.at = take(env.regions.next, 0, CHUNK)
+            w.end = w.at + CHUNK
+        }
+        let us = if node_tag(l.line) == EXPR_CONST { env.regions.bases[piece_of(env.regions.bases, x)].us } else { 0 }
+        w.one.at = w.at
+        w.one.out.clear()
+        w.one.add(env, l.line, l.more, q, us, has_bit(env.regions.lines.shared, x))
+        publish(env, env.regions.owns * env.regions.own_room, env.regions.common, w.at, w.one.out)
+        // If another worker was faster, everyone uses what that one made.
+        if replace_at(env.regions.lines.short, x, v.to_u32(), (SHORT_MADE | (w.at << 4)).to_u32()) { w.at += 1 }
+    }
+    place
+}
+
+// Where part `id` is. If it has not been made, it is next.
+@inline(always)
+fn Window.part_made(mut w: Window, env: Env, id: u64) -> u64 {
+    if id == NOT_THERE { return id }
+    let e = env.regions.lines.made(id)
+    if e == NONE_U32 { w.todo.push(id.to_u32()) }
+    e.to_u64()
+}
+
+// Gives the own area with number `i` to region `r`. What was in there before is gone.
+pub fn Window.begin(mut w: Window, env: Env, r: Region, i: u64) {
+    must(i < env.regions.owns)
+    w.own = i * env.regions.own_room
+    w.first = r.first
+    w.filled = r.first
+    w.after = r.after
+    w.piece = piece_of(env.regions.bases, r.first)
+    w.old_decls = w.decls
+    w.old_decls_end = w.decls_end
+    w.decls = r.decls
+    w.decls_end = r.decls_end
+}
+
+// Makes the expressions of the region up to `end`.
+@inline(never)
+fn Window.fill_to(mut w: Window, env: Env, end: u64) needs { Pages } {
+    must(end <= w.after)
+    let b = std.mem.replace(mut w.run, Batch { at: 0, out: [] })
+    let id = w.filled
+    b.at = w.own + (id - w.first)
+    while id < end {
+        while w.piece + 1 < env.regions.bases.len() && env.regions.bases[w.piece + 1].first <= id { w.piece += 1 }
+        // Read once: at any time another worker may make it, and then the line is gone.
+        let line = acquire_at_u32(env.regions.lines.short, id)
+        if (line & 15) == SHORT_MADE {
+            // A copy, which says where the other one is.
+            let n = env.base_exprs[line >> 4]
+            b.out.push(n)
+        } else {
+            let v = env.regions.lines.read(id, line)
+            let p = line_parts(v.line, v.more)
+            let q = Parts { x: w.part_at(env, p.x), y: w.part_at(env, p.y), z: w.part_at(env, p.z) }
+            b.add(env, v.line, v.more, q, env.regions.bases[w.piece].us, has_bit(env.regions.lines.shared, id))
+        }
+        id += 1
+        if b.out.len() == RUN || id == end {
+            publish(env, w.own, env.regions.own_room, b.at, b.out)
+            b.at += b.out.len()
+            b.out.clear()
+        }
+    }
+    w.filled = end
+    w.run = move b
+}
+
+@overflow(wrap)
+@inline(always)
+fn Window.part_at(mut w: Window, env: Env, id: u64) -> u64 needs { Pages } {
+    if id == NOT_THERE { return id }
+    if id >= w.first { return w.own + (id - w.first) }
+    let e = env.regions.lines.made(id)
+    if e != NONE_U32 { e.to_u64() } else { w.make(env, id).to_u64() }
+}
+
+// The type of declaration `d`, its value, and what rule `k` of the recursors gives.
+// NONE_U32 if there is none.
+@inline(never)
+pub fn Window.type_of(mut w: Window, env: Env, d: u32) -> u32 needs { Pages } { w.look_up(env, env.regions.types, d, 0) }
+
+@inline(never)
+pub fn Window.value_of(mut w: Window, env: Env, d: u32) -> u32 needs { Pages } { w.look_up(env, env.regions.values, d, 1) }
+
+@inline(never)
+pub fn Window.rule_of(mut w: Window, env: Env, k: u32) -> u32 needs { Pages } {
+    if w.on { expr_id(w.here(env, env.regions.rules[k.to_u64()].to_u64()).to_u64()) } else { NONE_U32 }
+}
+
+@overflow(wrap)
+@inline(always)
+fn Window.look_up(mut w: Window, env: Env, of: [u32], d: u32, k: u64) -> u32 needs { Pages } {
+    if !w.on { return NONE_U32 }
+    let i = d.to_u64()
+    let far = i - w.decls >= w.decls_end - w.decls
+    if far {
+        let e = acquire_at_u32(env.regions.known, i * 2 + k)
+        if e != 0 { return expr_id(e - 1) }
+    }
+    if of[i] == NONE_U32 { return NONE_U32 }
+    let e = w.here(env, of[i].to_u64())
+    // The type of a declaration of a later region may be in this one. Nobody else can use the
+    // own area.
+    if far && e.to_u64() >= env.regions.owns * env.regions.own_room { set_known(env.regions.known, i * 2 + k, e + 1) }
+    expr_id(e.to_u64())
+}
+
+@inline(always)
+fn set_known(xs: [std.sync.Atomic<u32>], i: u64, v: u32) { xs[i].store(v, .Release) }
+
+// Declaration `d` with its type, and rule `k` with what it gives.
+@inline(always)
+pub fn Window.decl(mut w: Window, env: Env, d: u32) -> DeclEntry needs { Pages } {
+    let decl = env.decls[d.to_u64()]
+    if decl.type_expr == NONE_U32 { decl.type_expr = w.type_of(env, d) }
+    decl
+}
+
+@inline(always)
+pub fn Window.rule(mut w: Window, env: Env, k: u32) -> RecRule needs { Pages } {
+    let rule = env.rec_rules[k.to_u64()]
+    if rule.rhs == NONE_U32 { rule.rhs = w.rule_of(env, k) }
+    rule
+}
+
+// Puts all expressions into memory, with the numbers from the file. No window may be in use.
+pub fn Env.complete(mut env: Env) needs { Pages } {
+    if env.regions.list.len() == 0 { return }
+    let total = env.regions.total
+    // Which common expression is where.
+    let base = env.regions.owns * env.regions.own_room
+    let ids = Vec.filled<u32>(load_at(env.regions.next, 0) - base, NONE_U32)
+    let id = 0u64
+    while id < total {
+        let e = env.regions.lines.made(id)
+        if e != NONE_U32 { ids[e.to_u64() - base] = id.to_u32() }
+        id += 1
+    }
+    env.regions.owns = 1
+    env.regions.own_room = total
+    let old = std.mem.replace(mut env.base_exprs, [])
+    env.base_exprs = Vec.filled<ExprNode>(total, blank_expr())
+    let b = Batch { at: 0, out: Vec.with_capacity<ExprNode>(RUN) }
+    let piece = 0u64
+    id = 0
+    while id < total {
+        while piece + 1 < env.regions.bases.len() && env.regions.bases[piece + 1].first <= id { piece += 1 }
+        let us = env.regions.bases[piece].us
+        let e = env.regions.lines.made(id)
+        let v = if e == NONE_U32 { env.regions.lines.read(id, acquire_at_u32(env.regions.lines.short, id)) } else { line_of(without_ids(old[e.to_u64()]), ids, base, us) }
+        b.add(env, v.line, v.more, line_parts(v.line, v.more), us, has_bit(env.regions.lines.shared, id))
+        id += 1
+        if b.out.len() == RUN || id == total {
+            publish(env, 0, total, b.at, b.out)
+            b.at += b.out.len()
+            b.out.clear()
+        }
+    }
+    for i in 0..env.decls.len() {
+        env.decls[i].type_expr = env.regions.types[i]
+        env.decls[i].value_expr = env.regions.values[i]
+    }
+    for i in 0..env.rec_rules.len() {
+        env.rec_rules[i].rhs = env.regions.rules[i]
+    }
+    decl_ids(mut env)
+    env.regions = Regions.none()
+    // Finds the copies as well. One thread may need that, see main.
+    env.indexed = compute_free_vars(mut env.base_exprs)
+    env.open_order = first_open(env)
+}
+
+// The line that common expression `e` was made from. `ids` are the numbers in the file, by
+// place from `base` on, and `us` is where the universes of its piece begin.
+fn line_of(e: ExprNode, ids: [u32], base: u64, us: u32) -> Line {
+    let a = e.a.to_u64()
+    let b = e.b.to_u64()
+    let c = e.c.to_u64()
+    let d = 0u64
+    let flags = 0u64
+    if e.tag == EXPR_APP {
+        a = ids[a - base].to_u64()
+        b = ids[b - base].to_u64()
+        c = 0
+    } else if e.tag == EXPR_LAM || e.tag == EXPR_FORALL {
+        b = ids[b - base].to_u64()
+        c = ids[c - base].to_u64()
+        flags = (e.flags & BI_MASK).to_u64()
+    } else if e.tag == EXPR_LET {
+        b = ids[b - base].to_u64()
+        c = ids[c - base].to_u64()
+        d = ids[e.d.to_u64() - base].to_u64()
+        flags = (e.flags & FLAG_NONDEP).to_u64()
+    } else if e.tag == EXPR_PROJ {
+        c = ids[c - base].to_u64()
+    } else if e.tag == EXPR_CONST {
+        b -= us.to_u64()
+    } else if e.tag == EXPR_BVAR || e.tag == EXPR_LIT_NAT_SMALL {
+        d = a >> 28
+        a &= NODE_ID
+    }
+    Line.of(e.tag, a, b, c, d, flags)
+}
+
+@overflow(wrap)
+@inline(always)
+fn range_mask(range: u32) -> u64 {
+    if range >= 62 { FV_ALL } else { (1 << range.to_u64()) - 1 }
+}
+
+// Adds the expression with that line. `p` has its parts, with the places they have now,
+// and `us` is where the universes of its piece begin. Gives the same as index_expr, but
+// does not look for copies. That takes a large table, and saves little on expressions
+// that are gone after a few declarations.
+@overflow(wrap)
+@inline(always)
+fn Batch.add(mut m: Batch, env: Env, line: u64, more: u64, p: Parts, us: u32, shared: bool) {
+    let id = m.at + m.out.len()
+    let tag = node_tag(line)
+    let x = p.x.to_u32()
+    let y = p.y.to_u32()
+    let e = ExprNode {
+        tag, flags: 0, arg: 0, shared: if shared { SHARED_MANY } else { SHARED_ONCE }, raw_range: 0, a: node_a(line).to_u32(), b: (line >> 32).to_u32(),
+        c: (more & NODE_ID).to_u32(), d: expr_id(id), info: 0,
+    }
+    let free = 0u64
+    if tag == EXPR_APP {
+        let f = m.part(env, x)
+        let a = m.part(env, y)
+        let l = f.info & (FV_ALL | FV_OVER)
+        let r = a.info & (FV_ALL | FV_OVER)
+        free = l | r
+        e.a = expr_id(p.x)
+        e.b = expr_id(p.y)
+        e.raw_range = std.num.max(loaded_range(f), loaded_range(a))
+        let (c, n, v) = spine_of(f, e.a, a)
+        e.c = c
+        e.arg = v
+        e.flags = ((f.flags | a.flags) & FLAG_HAS_PARAM_UNIV) | n
+    } else if tag == EXPR_LAM || tag == EXPR_FORALL {
+        let t = m.part(env, x)
+        let b = m.part(env, y)
+        let l = t.info & (FV_ALL | FV_OVER)
+        let r = b.info & (FV_ALL | FV_OVER)
+        r = fv_under(r)
+        free = l | r
+        e.b = expr_id(p.x)
+        e.c = expr_id(p.y)
+        e.raw_range = std.num.max(loaded_range(t), range_under(b))
+        e.flags = ((t.flags | b.flags) & FLAG_HAS_PARAM_UNIV) | (more >> 56).to_u8()
+    } else if tag == EXPR_LET {
+        let t = m.part(env, x)
+        let v = m.part(env, y)
+        let b = m.part(env, p.z.to_u32())
+        free = (t.info & (FV_ALL | FV_OVER)) | (v.info & (FV_ALL | FV_OVER)) | fv_under(b.info & (FV_ALL | FV_OVER))
+        e.b = expr_id(p.x)
+        e.c = expr_id(p.y)
+        e.d = expr_id(p.z)
+        e.raw_range = std.num.max(std.num.max(loaded_range(t), loaded_range(v)), range_under(b))
+        e.flags = ((t.flags | v.flags | b.flags) & FLAG_HAS_PARAM_UNIV) | (more >> 56).to_u8()
+    } else if tag == EXPR_PROJ {
+        let s = m.part(env, x)
+        free = s.info & (FV_ALL | FV_OVER)
+        e.c = expr_id(p.x)
+        e.raw_range = loaded_range(s)
+        e.flags = s.flags & FLAG_HAS_PARAM_UNIV
+    } else if tag == EXPR_BVAR || tag == EXPR_LIT_NAT_SMALL {
+        e.a = (node_a(line) | (((more >> 28) & NODE_ID) << 28)).to_u32()
+        if tag == EXPR_BVAR {
+            free = if e.a < 62 { 1 << e.a.to_u64() } else { FV_OVER }
+            e.raw_range = e.a + 1
+            e.d = NONE_U32
+        }
+    } else if tag == EXPR_CONST {
+        e.b += us
+        for u in env.base_us_pool.view_of()[e.b.to_u64()..e.b.to_u64() + e.c.to_u64()] {
+            if env.base_levels[u.to_u64()].has_param { e.flags = FLAG_HAS_PARAM_UNIV; break }
+        }
+    } else if tag == EXPR_SORT {
+        if env.base_levels[e.a.to_u64()].has_param { e.flags = FLAG_HAS_PARAM_UNIV }
+    }
+    if e.raw_range == 0 { free = 0 }
+    if (free & FV_OVER) != 0 { free = FV_OVER | range_mask(e.raw_range) }
+    e.info = free
+    m.out.push(e)
+}
+
+// Copies the new expressions to their places from `at` on, which are in the area of `room`
+// places from `area` on. base_exprs is shared by all workers, and each writes only to its
+// own areas, whose ids no other one has. This worker reads these places only through ids
+// that it gets after this.
+@inline(never)
+fn publish(env: Env, area: u64, room: u64, at: u64, xs: [ExprNode]) needs { Pages } {
+    if xs.len() == 0 { return }
+    // Whatever went wrong before, this stays in one area.
+    let owns = env.regions.owns * env.regions.own_room
+    if area == owns {
+        must(room == env.regions.common)
+    } else {
+        must(room == env.regions.own_room && area < owns && area % room == 0)
+    }
+    must(at >= area && at - area <= room && xs.len() <= room - (at - area))
+    must(area + room <= env.base_exprs.len())
+    // Blood and LLVM take it that nobody writes to a table that is lent to a function while
+    // the function reads it. So the table must not be lent to one that writes to it or makes
+    // expressions, neither here nor anywhere else: they get `env`. To those who read it, the
+    // calls below may have written anything that has an address.
+    let to = Pages.at_expr(env.base_exprs, b"")
+    let from = Pages.at_expr(xs, b"")
+    must(to != 0 && from != 0)
+    let size = std.mem.size_of<ExprNode>()
+    let _ = Pages.copy(to + at * size, from, xs.len() * size)
+}
+
+// Overwrites the region in the own area by what is no expression: any use of one stops the
+// program, for every field that can be an id is out of range. For tests.
+pub fn Window.poison_own(mut w: Window, env: Env) needs { Pages } {
+    publish(env, w.own, env.regions.own_room, w.own, Vec.filled<ExprNode>(w.after - w.first, ExprNode {
+        tag: 255, flags: 0, arg: 0, shared: 0, raw_range: 0, a: 0xfffffff0, b: 0xfffffff0, c: 0xfffffff0, d: 0xfffffff0, info: 0,
+    }))
+    w.filled = w.first
+    w.after = w.first
+}
