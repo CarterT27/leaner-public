@@ -15,6 +15,7 @@ shareable extern service Pages {
     // Finding nothing in a table gives its address.
     fn at_u32(table: [u32], nothing: [u8]) -> u64 = "memmem"
     fn at_u64(table: [u64], nothing: [u8]) -> u64 = "memmem"
+    fn at_decl(table: [Hc2Decl], nothing: [u8]) -> u64 = "memmem"
     fn at_expr(table: [ExprNode], nothing: [u8]) -> u64 = "memmem"
     fn at_node(table: [VNode], nothing: [u8]) -> u64 = "memmem"
     fn at_atom(table: [AtomEnt], nothing: [u8]) -> u64 = "memmem"
@@ -24,6 +25,7 @@ shareable extern service Pages {
 }
 
 const MADV_HUGEPAGE: i32 = 14
+const MADV_POPULATE_WRITE: i32 = 23
 const HUGE_MIN: u64 = 4_194_304 // smaller tables gain little
 const M_TRIM_THRESHOLD: i32 = -1
 const M_TOP_PAD: i32 = -2
@@ -36,7 +38,7 @@ const M_MMAP_THRESHOLD: i32 = -3
 // a time. With one, calloc would have to write zeros to what the heap has too much.
 //
 // The heap keeps what is freed at its end. If it could not grow once, for instance because it
-// has come to another mapping, but can for a smaller block, glibc 2.43 frees
+// has come to the range of scripts/one_place.c, but can for a smaller block, glibc 2.43 frees
 // the old end first, which gives the new one back to Linux, and then malloc finds no memory.
 fn set_up_malloc(threads: u64) needs { Pages } {
     if !std.os.linux() { return }
@@ -153,6 +155,24 @@ fn huge_range(mut left: u64, at: u64, bytes: u64) needs { Pages } {
     left -= len
 }
 
+// Populates anonymous pages for writing in bulk (Linux 5.14+), avoiding per-page fault traps
+// and zero-page COW faults. Ignored on older kernels or non-Linux.
+fn prefault_range(at: u64, bytes: u64) needs { Pages } {
+    if !std.os.linux() || at == 0 || bytes < 4096 { return }
+    let from = (at + 4095) & ~4095
+    let to = (at + bytes) & ~4095
+    if to > from { let _ = Pages.madvise(from, to - from, MADV_POPULATE_WRITE) }
+}
+
+// Returns (copies_addr, copies_bytes, exprs_addr, exprs_bytes) for background prefaulting during parse.
+fn StreamParser.prefault_spans(sp: StreamParser) -> (u64, u64, u64, u64) needs { Pages } {
+    let c_at = Pages.at_u32(sp.sc.copies.view_of(), b"")
+    let c_bytes = sp.sc.copies.len() * 4
+    let x_at = Pages.at_expr(sp.env.base_exprs.view_of(), b"")
+    let x_bytes = sp.env.base_exprs.len() * std.mem.size_of<ExprNode>()
+    (c_at, c_bytes, x_at, x_bytes)
+}
+
 // For tables that are new. A huge page can only be had where no small one is in use.
 fn Hc.ask_huge(h: Hc) needs { Pages } {
     let left = h.huge
@@ -187,8 +207,54 @@ fn memory_need(size: u64) -> u64 {
     size + size / 4 + tables
 }
 
-// Tables that are at least this long have a mapping of their own.
+// For one thread, once all expressions are there: none may be added afterwards. The optimised
+// build then leaves the check of an expression's id to the memory protection.
+fn settle_exprs(mut v: Vec<ExprNode>) {
+    // So many are in a mapping of their own.
+    if v.cap() < SETTLED_MIN {
+        let w = Vec.with_capacity<ExprNode>(SETTLED_MIN)
+        for e in v { w.push(e) }
+        v = w
+    }
+    assert(set_apart(mut v) == v.len())
+}
+
 const SETTLED_MIN: u64 = 262_144
+
+// scripts/build_optimized.py adds a call of leaner_set_apart, see scripts/one_place.c. Here
+// everything stays where it is.
+@inline(never)
+fn set_apart(mut v: Vec<ExprNode>) -> u64 { v.len() }
+
+// The same for the nodes, which the optimised build moves to a range of their own when the Hc
+// is made. Only a part of it has memory, which is the capacity. `again` = 0 asks for more, and 1
+// for as much as at first, with zeros. Zero says that nothing was done, because they are not
+// in such a range. Then the buffer is a Vec's like any other.
+@inline(never)
+fn nodes_apart(mut v: Vec<VNode>, again: u64) -> u64 {
+    let _ = v.len() + again
+    0
+}
+
+// The tables that `atoms_apart`, `reads_apart` and `many_apart` are asked about are where the
+// optimised build has them in its instructions, see scripts/one_place.c. So they must stay there:
+// this makes an old one all zeros without another taking its place. Zero says that nothing was
+// done, because it is not in such a place. No other function may replace or resize these.
+@inline(never)
+fn atoms_apart(mut v: Vec<AtomEnt>) -> u64 {
+    let _ = v.len()
+    0
+}
+@inline(never)
+fn reads_apart(mut v: Vec<ReadEnt>) -> u64 {
+    let _ = v.len()
+    0
+}
+@inline(never)
+fn many_apart(mut v: Vec<ManyEnt>) -> u64 {
+    let _ = v.len()
+    0
+}
 
 // The expressions stay, and gain less than the tables that the checker makes later.
 fn HugePages.ask_huge_exprs(mut g: HugePages, v: Vec<ExprNode>) needs { Pages } {

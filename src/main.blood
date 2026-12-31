@@ -49,7 +49,7 @@ fn print_usage() needs { std.sys.Stdio } {
     print_line("  --only NAME additionally requires NAME to be present. The entire export is checked.")
     print_line("  --max-depth N sets declaration checking depth (default 2500, max 20000). Larger limits need a 128 MiB stack and apply only on the main thread.")
     print_line("  --piece-bytes N makes several threads read even a small file, N bytes at a time. For tests.")
-    print_line("  --whole keeps all expressions in memory instead of checking the export in regions.")
+    print_line("  --whole retains all expressions so optimized builds can use the second engine on several threads. This uses more memory.")
     print_line("  --poison spoils expressions as soon as several threads should be done with them. For tests.")
     print_line("  --mem-stats prints the memory in use after loading and after checking.")
     print_line("  --huge-pages auto|on|off asks Linux for huge pages as far as it has them free (default), always or never.")
@@ -220,9 +220,381 @@ fn stream_parse_stdin() -> Env needs { std.sys.Stdio } fails { KernelError } {
     sp.finish()?
 }
 
+const PREFAULT_CHUNK: u64 = 16_777_216 // 16 MiB per background prefault step
+
+// Background worker that prefaults `copies` and the used prefix of `base_exprs` in 16 MiB
+// chunks while the parser runs, stopping promptly if parsing finishes or fails early.
+fn prefault_parse_tables(
+    c_at: u64, c_bytes: u64, x_at: u64, x_bytes: u64,
+    next: std.sync.Atomic<u64>, done: std.sync.Atomic<bool>,
+) needs { Pages } {
+    let c_chunks = if c_bytes > 0 { (c_bytes + PREFAULT_CHUNK - 1) / PREFAULT_CHUNK } else { 0 }
+    let x_chunks = if x_bytes > 0 { (x_bytes + PREFAULT_CHUNK - 1) / PREFAULT_CHUNK } else { 0 }
+    let total = c_chunks + x_chunks
+    loop {
+        if done.load(.Relaxed) { return }
+        let k = next.fetch_add(1, .Relaxed)
+        if k >= total { return }
+        if k < c_chunks {
+            let off = k * PREFAULT_CHUNK
+            let len = if c_bytes - off > PREFAULT_CHUNK { PREFAULT_CHUNK } else { c_bytes - off }
+            prefault_range(c_at + off, len)
+        } else {
+            let off = (k - c_chunks) * PREFAULT_CHUNK
+            let len = if x_bytes - off > PREFAULT_CHUNK { PREFAULT_CHUNK } else { x_bytes - off }
+            prefault_range(x_at + off, len)
+        }
+    }
+}
+
+fn run_parser_worker(
+    full: view std.sync.Channel<std.bytes.Bytes>,
+    empty: view std.sync.Channel<std.bytes.Bytes>,
+    done: std.sync.Atomic<bool>,
+    sp_box: view std.sync.Mutex<Option<StreamParser>>,
+    parse_err: view std.sync.Mutex<Option<KernelError>>,
+) {
+    let local_sp: Option<StreamParser> = .None
+    sp_box.with({ mut slot => std.mem.swap(mut slot, mut local_sp) })
+    if move local_sp is .Some(parser) {
+        loop {
+            let got: Option<std.bytes.Bytes> = try {
+                .Some(full.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            let .Some(buf) = move got else { break }
+            let ok = try {
+                parser.feed_chunk(buf.view_of())?
+                true
+            } catch {
+                e => {
+                    parse_err.with({ mut slot => slot = .Some(KernelError.make(e.kind, e.msg)) })
+                    false
+                }
+            }
+            if !ok {
+                done.store(true, .Release)
+                empty.close()
+                break
+            }
+            let _ = empty.send(move buf)
+        }
+        done.store(true, .Release)
+        let back: Option<StreamParser> = .Some(move parser)
+        sp_box.with({ mut slot => std.mem.swap(mut slot, mut back) })
+    }
+}
+
+fn run_reader_worker(
+    fd: std.os.Fd,
+    ndjson_path: str,
+    full: view std.sync.Channel<std.bytes.Bytes>,
+    empty: view std.sync.Channel<std.bytes.Bytes>,
+    done: std.sync.Atomic<bool>,
+    io_err: view std.sync.Mutex<Option<KernelError>>,
+) needs { std.sys.Fs } {
+    loop {
+        if done.load(.Acquire) { break }
+        let got: Option<std.bytes.Bytes> = try {
+            .Some(empty.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        let .Some(buf) = move got else { break }
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                io_err.with({ mut slot => slot = .Some(KernelError.make("IoError", "failed to read $ndjson_path")) })
+                break
+            }
+        }
+        if n == 0 { break }
+        match full.send(move buf) {
+            .Ok(_) => {},
+            .Err(_) => { break }
+        }
+    }
+    full.close()
+}
+
+fn prefault_copies_only(
+    c_at: u64, c_bytes: u64,
+    next: std.sync.Atomic<u64>, done: std.sync.Atomic<bool>,
+) needs { Pages } {
+    let c_chunks = if c_bytes > 0 { (c_bytes + PREFAULT_CHUNK - 1) / PREFAULT_CHUNK } else { 0 }
+    loop {
+        if done.load(.Relaxed) { return }
+        let k = next.fetch_add(1, .Relaxed)
+        if k >= c_chunks { return }
+        let off = k * PREFAULT_CHUNK
+        let len = if c_bytes - off > PREFAULT_CHUNK { PREFAULT_CHUNK } else { c_bytes - off }
+        prefault_range(c_at + off, len)
+    }
+}
+
+// Maximum number of expressions that can appear in one 4 MiB chunk (shortest JSON expr line is 19 bytes).
+const MAX_EXPRS_PER_CHUNK: u64 = 262_144
+const STREAM_WORK_CHUNK: u64 = 8192
+const ROLLING_AHEAD_BYTES: u64 = 33_554_432 // prefault base_exprs 32 MiB ahead of parser
+
+fn run_stream_parser_worker(
+    full: view std.sync.Channel<std.bytes.Bytes>,
+    empty: view std.sync.Channel<std.bytes.Bytes>,
+    done: std.sync.Atomic<bool>,
+    io_failed: std.sync.Atomic<bool>,
+    parsed_exprs: std.sync.Atomic<u64>,
+    parse_end_ns: std.sync.Atomic<u64>,
+    stream_started: std.sync.Atomic<bool>,
+    sp_box: view std.sync.Mutex<Option<StreamParser>>,
+    parse_err: view std.sync.Mutex<Option<KernelError>>,
+    est_size: u64,
+    workers: u64,
+    huge_left: u64,
+) needs { Pages } {
+    let local_sp: Option<StreamParser> = .None
+    sp_box.with({ mut slot => std.mem.swap(mut slot, mut local_sp) })
+    let stream = Hc2Stream.new(est_size, workers, huge_left)
+    let had_err = false
+    if move local_sp is .Some(parser) {
+        loop {
+            let got: Option<std.bytes.Bytes> = try {
+                .Some(full.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            let .Some(buf) = move got else { break }
+            // Never let add_blank_exprs reallocate base_exprs while streaming workers read it.
+            if stream.started && !stream.stopped
+                && parser.dense_exprs() + MAX_EXPRS_PER_CHUNK > parser.env.base_exprs.len() {
+                hc2_stream_done(3)
+                stream.stopped = true
+            }
+            let ok = try {
+                parser.feed_chunk(buf.view_of())?
+                true
+            } catch {
+                e => {
+                    parse_err.with({ mut slot => slot = .Some(KernelError.make(e.kind, e.msg)) })
+                    false
+                }
+            }
+            if !ok {
+                had_err = true
+                done.store(true, .Release)
+                empty.close()
+                break
+            }
+            let cur = parser.dense_exprs()
+            parsed_exprs.store(cur, .Release)
+            stream.maybe_publish(parser.env, cur, parser.has_gaps(), false)
+            let _ = empty.send(move buf)
+        }
+        if !had_err && !io_failed.load(.Acquire) {
+            if stream.started && !stream.stopped
+                && parser.dense_exprs() + MAX_EXPRS_PER_CHUNK > parser.env.base_exprs.len() {
+                hc2_stream_done(3)
+                stream.stopped = true
+            }
+            let ok = try {
+                parser.flush_carry()?
+                true
+            } catch {
+                e => {
+                    parse_err.with({ mut slot => slot = .Some(KernelError.make(e.kind, e.msg)) })
+                    false
+                }
+            }
+            if ok {
+                let cur = parser.dense_exprs()
+                stream.maybe_publish(parser.env, cur, parser.has_gaps(), true)
+                parser.drop_copies()
+            } else {
+                had_err = true
+            }
+        }
+        done.store(true, .Release)
+        parse_end_ns.store(std.perf.now_ns(), .Release)
+        stream_started.store(stream.started, .Release)
+        hc2_stream_done(if had_err || io_failed.load(.Acquire) { 2 } else { 1 })
+        let back: Option<StreamParser> = .Some(move parser)
+        sp_box.with({ mut slot => std.mem.swap(mut slot, mut back) })
+    }
+    if !had_err && !io_failed.load(.Acquire) && stream.started {
+        let _ = hc2_stream_work(0, STREAM_WORK_CHUNK, workers)
+    }
+}
+
+fn run_stream_reader_worker(
+    fd: std.os.Fd,
+    ndjson_path: str,
+    full: view std.sync.Channel<std.bytes.Bytes>,
+    empty: view std.sync.Channel<std.bytes.Bytes>,
+    done: std.sync.Atomic<bool>,
+    io_failed: std.sync.Atomic<bool>,
+    parsed_exprs: std.sync.Atomic<u64>,
+    io_err: view std.sync.Mutex<Option<KernelError>>,
+    x_at: u64,
+    x_cap_bytes: u64,
+    workers: u64,
+) needs { std.sys.Fs, Pages } {
+    let pref_at = 0u64
+    let init_end = if x_cap_bytes < ROLLING_AHEAD_BYTES { x_cap_bytes } else { ROLLING_AHEAD_BYTES }
+    while pref_at < init_end && !done.load(.Relaxed) {
+        let len = if init_end - pref_at > PREFAULT_CHUNK { PREFAULT_CHUNK } else { init_end - pref_at }
+        prefault_range(x_at + pref_at, len)
+        pref_at += len
+    }
+    let had_err = false
+    loop {
+        if done.load(.Acquire) { break }
+        let got: Option<std.bytes.Bytes> = try {
+            .Some(empty.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        let .Some(buf) = move got else { break }
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                io_err.with({ mut slot => slot = .Some(KernelError.make("IoError", "failed to read $ndjson_path")) })
+                io_failed.store(true, .Release)
+                had_err = true
+                break
+            }
+        }
+        if n == 0 { break }
+        match full.send(move buf) {
+            .Ok(_) => {},
+            .Err(_) => { break }
+        }
+        // Keep base_exprs populated just ahead of the parser without touching unused tail pages.
+        let target = parsed_exprs.load(.Acquire) * std.mem.size_of<ExprNode>() + ROLLING_AHEAD_BYTES
+        let cap_target = if target < x_cap_bytes { target } else { x_cap_bytes }
+        if pref_at < cap_target && !done.load(.Relaxed) {
+            let len = if cap_target - pref_at > PREFAULT_CHUNK { PREFAULT_CHUNK } else { cap_target - pref_at }
+            prefault_range(x_at + pref_at, len)
+            pref_at += len
+        }
+    }
+    full.close()
+    if !had_err && !done.load(.Acquire) {
+        let _ = hc2_stream_work(1, STREAM_WORK_CHUNK, workers)
+    }
+}
+
+fn run_stream_check_worker(
+    wid: u64,
+    c_at: u64,
+    c_bytes: u64,
+    pref_next: std.sync.Atomic<u64>,
+    done: std.sync.Atomic<bool>,
+    workers: u64,
+) needs { Pages } {
+    prefault_copies_only(c_at, c_bytes, pref_next, done)
+    let _ = hc2_stream_work(wid, STREAM_WORK_CHUNK, workers)
+}
+
+// Streams parsing (wid 0) and async I/O + rolling base_exprs prefault (wid 1) concurrently with
+// hc2 checking (wid 2..N-1, joined by wid 0 and wid 1 after EOF).
+fn parse_and_stream_file(
+    fd: std.os.Fd,
+    ndjson_path: str,
+    move sp: StreamParser,
+    est_size: u64,
+    workers: u64,
+    huge_left: u64,
+) -> (StreamParser, u64, bool) needs { std.sys.Fs, std.tasks.Tasks, Pages } fails { KernelError } {
+    let (c_at, c_bytes, x_at, x_cap_bytes) = sp.prefault_spans()
+    let full = std.sync.Channel.new<std.bytes.Bytes>(2)
+    let empty = std.sync.Channel.new<std.bytes.Bytes>(2)
+    let _ = empty.send(std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES))
+    let _ = empty.send(std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES))
+    let done = std.sync.Atomic.new(false)
+    let io_failed = std.sync.Atomic.new(false)
+    let parsed_exprs = std.sync.Atomic.new(0)
+    let parse_end_ns = std.sync.Atomic.new(0)
+    let stream_started = std.sync.Atomic.new(false)
+    let pref_next = std.sync.Atomic.new(0)
+    let parse_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
+    let io_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
+    let sp_box: std.sync.Mutex<Option<StreamParser>> = std.sync.Mutex.new(.Some(move sp))
+    let n_workers = if workers > 1024 { 1024 } else { workers }
+    hc2_stream_prep()
+    std.tasks.parallel_for(n_workers, { wid =>
+        if wid == 0 {
+            run_stream_parser_worker(full, empty, done, io_failed, parsed_exprs, parse_end_ns, stream_started, sp_box, parse_err, est_size, n_workers, huge_left)
+        } else if wid == 1 {
+            run_stream_reader_worker(fd, ndjson_path, full, empty, done, io_failed, parsed_exprs, io_err, x_at, x_cap_bytes, n_workers)
+        } else {
+            run_stream_check_worker(wid, c_at, c_bytes, pref_next, done, n_workers)
+        }
+    })
+    full.release()
+    empty.release()
+    let sp_back = std.sync.Mutex.into_inner(move sp_box)
+    let pe = std.sync.Mutex.into_inner(move parse_err)
+    let ie = std.sync.Mutex.into_inner(move io_err)
+    if pe is .Some(e) {
+        hc2_stream_done(4)
+        fail e
+    }
+    if ie is .Some(e) {
+        hc2_stream_done(4)
+        fail e
+    }
+    let .Some(back) = move sp_back else {
+        hc2_stream_done(4)
+        fail KernelError.make("InternalError", "stream parser lost state")
+    }
+    (move back, parse_end_ns.load(.Acquire), stream_started.load(.Acquire))
+}
+
+// Overlaps file reads and page-fault population with single-threaded fast parsing.
+fn parse_file_async(
+    fd: std.os.Fd, ndjson_path: str, move sp: StreamParser, est_size: u64, workers: u64,
+) -> StreamParser needs { std.sys.Fs, std.tasks.Tasks, Pages } fails { KernelError } {
+    let (c_at, c_bytes, x_at, x_cap_bytes) = sp.prefault_spans()
+    // Pre-fault the ~65% of base_exprs that typical exports fill (est_size / 40 was the cap;
+    // Mathlib fills ~68% of it). Avoids touching unused tail pages.
+    let x_bytes = x_cap_bytes * 65 / 100
+    let full = std.sync.Channel.new<std.bytes.Bytes>(2)
+    let empty = std.sync.Channel.new<std.bytes.Bytes>(2)
+    let _ = empty.send(std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES))
+    let _ = empty.send(std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES))
+    let done = std.sync.Atomic.new(false)
+    let pref_next = std.sync.Atomic.new(0)
+    let parse_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
+    let io_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
+    let sp_box: std.sync.Mutex<Option<StreamParser>> = std.sync.Mutex.new(.Some(move sp))
+    let n_workers = if workers > 8 { 8 } else { workers }
+    std.tasks.parallel_for(n_workers, { wid =>
+        if wid == 0 {
+            run_parser_worker(full, empty, done, sp_box, parse_err)
+        } else if wid == 1 {
+            run_reader_worker(fd, ndjson_path, full, empty, done, io_err)
+        } else if est_size >= PARALLEL_MIN_BYTES {
+            prefault_parse_tables(c_at, c_bytes, x_at, x_bytes, pref_next, done)
+        }
+    })
+    full.release()
+    empty.release()
+    let sp_back = std.sync.Mutex.into_inner(move sp_box)
+    let pe = std.sync.Mutex.into_inner(move parse_err)
+    let ie = std.sync.Mutex.into_inner(move io_err)
+    if pe is .Some(e) { fail e }
+    if ie is .Some(e) { fail e }
+    let .Some(back) = move sp_back else { fail KernelError.make("InternalError", "async parser lost state") }
+    back
+}
+
 // Reads the export, with `several` readers if they can. A pipe can be read only once and
 // from one opening, so nothing here opens the path again.
-fn parse_file(ndjson_path: str, threads: u64, piece_bytes: u64, how: LoadHow, mut several: bool, mut g: HugePages) -> Env needs { std.sys.Fs, std.tasks.Tasks, Pages } fails { KernelError } {
+fn parse_file(ndjson_path: str, readers: u64, workers: u64, piece_bytes: u64, how: LoadHow, mut several: bool, mut g: HugePages) -> Env needs { std.sys.Fs, std.tasks.Tasks, Pages } fails { KernelError } {
     let fd = try {
         std.sys.Fs.open(ndjson_path, std.sys.OpenHow.Read)?
     } catch {
@@ -230,7 +602,7 @@ fn parse_file(ndjson_path: str, threads: u64, piece_bytes: u64, how: LoadHow, mu
             fail KernelError.make("IoError", "failed to open $ndjson_path")
         }
     }
-    if load_parallel(fd, threads, piece_bytes, how, mut g) is .Some(e) {
+    if load_parallel(fd, readers, piece_bytes, how, mut g) is .Some(e) {
         std.sys.Fs.close_quiet(move fd)
         several = true
         return e
@@ -240,10 +612,22 @@ fn parse_file(ndjson_path: str, threads: u64, piece_bytes: u64, how: LoadHow, mu
     } catch {
         std.sys.IoError { .. } => { 0 }
     }
-    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
     let sp = StreamParser.new(est_size)
     sp.ask_huge(mut g, est_size)
+    if workers > 1 && est_size >= PARALLEL_MIN_BYTES {
+        let done_sp = try {
+            parse_file_async(fd, ndjson_path, move sp, est_size, workers)?
+        } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        return done_sp.finish()?
+    }
     let read_err: Option<KernelError> = .None
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
     loop {
         buf.clear()
         let got = try {
@@ -293,6 +677,36 @@ fn print_env_mem(env: Env) needs { std.sys.Stdio } {
     print_err("  $n expressions $exprs MiB, levels and their lists $levels MiB, names $names MiB and long texts, declarations $decls MiB")
 }
 
+fn check_with_retries(
+    mut env: Env,
+    mut cfg: CheckConfig,
+    main_depth: u32,
+    progress_step: u64,
+    verbose: bool,
+) -> CheckStats needs { std.sys.Stdio, std.tasks.Tasks, Pages } fails { KernelError } {
+    loop {
+        try { return check_env_with_progress(env, cfg, progress_step)? } catch {
+            e => {
+                if e.kind == BARE_APPS {
+                    if verbose { print_err("the second engine has no room") }
+                    add_spines(mut env)
+                    continue
+                }
+                // Which limits a checker runs into depends on what it remembers, and each of
+                // several has seen only a part of the declarations. One thread decides then,
+                // which also needs the least memory.
+                let limited = cfg.num_threads > 1 && (e.kind == "ResourceLimit" || e.kind == "MemoryLimit")
+                if !limited { fail e }
+                cfg.num_threads = 1
+                cfg.max_depth = main_depth
+                if verbose { print_err("retrying on the main thread after a worker resource limit") }
+                if verbose && env.regions.list.len() > 0 { print_err("putting all expressions into memory") }
+                env.complete()
+            }
+        }
+    }
+}
+
 // `ndjson_path` is what `args` name, or the export that was made of it.
 fn check_ndjson_file(
     args: CliArgs,
@@ -309,12 +723,73 @@ fn check_ndjson_file(
     let several = false
     // Progress is counted in declarations, not in regions.
     let how: LoadHow = if args.show_progress || args.whole { .Whole } else if cfg.poison { .Poison } else { .ByRegion }
-    let env = if ndjson_path == "-" {
+    cfg.fast_exit = !show_lean_times && !args.mem_stats
+    let try_stream = ndjson_path != "-" && how == .Whole && cfg.num_threads >= 2
+        && cfg.max_depth >= DEFAULT_TC_DEPTH && args.piece_bytes == 0 && !args.show_progress && hc2_there(true)
+    let streamed = false
+    let parse_end_at = 0u64
+    let env = if try_stream {
+        let fd = try {
+            std.sys.Fs.open(ndjson_path, std.sys.OpenHow.Read)?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail KernelError.make("IoError", "failed to open $ndjson_path")
+            }
+        }
+        let est_size = try {
+            std.sys.Fs.size(fd)?
+        } catch {
+            std.sys.IoError { .. } => { 0 }
+        }
+        if est_size >= PARALLEL_MIN_BYTES {
+            let sp = StreamParser.new(est_size)
+            settle_exprs(mut sp.env.base_exprs)
+            sp.ask_huge(mut huge, est_size)
+            if Pages.at_expr(sp.env.base_exprs.view_of(), b"") == HC2_EXPRS_ADDR {
+                let (done_sp, p_end, did_stream) = try {
+                    parse_and_stream_file(fd, ndjson_path, move sp, est_size, cfg.num_threads, huge.left)?
+                } catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail e
+                    }
+                }
+                std.sys.Fs.close_quiet(move fd)
+                parse_end_at = p_end
+                streamed = did_stream
+                try {
+                    done_sp.finish()?
+                } catch {
+                    e => {
+                        if streamed { hc2_stream_done(4) }
+                        fail e
+                    }
+                }
+            } else {
+                let done_sp = try {
+                    parse_file_async(fd, ndjson_path, move sp, est_size, cfg.num_threads)?
+                } catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail e
+                    }
+                }
+                std.sys.Fs.close_quiet(move fd)
+                done_sp.finish()?
+            }
+        } else {
+            std.sys.Fs.close_quiet(move fd)
+            parse_file(ndjson_path, 1, cfg.num_threads, args.piece_bytes, how, mut several, mut huge)?
+        }
+    } else if ndjson_path == "-" {
         stream_parse_stdin()?
     } else {
-        parse_file(ndjson_path, cfg.num_threads, args.piece_bytes, how, mut several, mut huge)?
+        // The optimised build has a faster reader for one thread, and with everything in memory
+        // most of the time goes into what several can only do one after the other.
+        let readers = if how == .Whole && args.piece_bytes == 0 && hc2_there(true) { 1 } else { cfg.num_threads }
+        parse_file(ndjson_path, readers, cfg.num_threads, args.piece_bytes, how, mut several, mut huge)?
     }
-    let parse_ns = std.perf.now_ns() - t_parse_0
+    let parse_ns = if streamed && parse_end_at > t_parse_0 { parse_end_at - t_parse_0 } else { std.perf.now_ns() - t_parse_0 }
 
     if args.verbose {
         let n_names = env.names.len()
@@ -325,7 +800,7 @@ fn check_ndjson_file(
         print_err("parsed $n_names names, $n_exprs exprs, $n_decls decls in $p_str$how")
     }
 
-    if cfg.num_threads > 1 { give_back_memory() }
+    if cfg.num_threads > 1 && !streamed { give_back_memory() }
     if args.mem_stats {
         print_mem("after loading")
         print_env_mem(env)
@@ -333,7 +808,14 @@ fn check_ndjson_file(
 
     let t_check_0 = std.perf.now_ns()
     for ti in 0..args.decls.len() {
-        require_target(env, args.decls[ti])?
+        try {
+            require_target(env, args.decls[ti])?
+        } catch {
+            e => {
+                if streamed { hc2_stream_done(4) }
+                fail e
+            }
+        }
     }
     let progress_step = if args.show_progress { PROGRESS_STEP_DECLS } else { 0 }
     if env.base_exprs.len() >= MANY_EXPRS { huge.look(memory_need(env.base_exprs.len() * BYTES_PER_EXPR)) }
@@ -341,28 +823,49 @@ fn check_ndjson_file(
     // Only the main thread can rely on the process stack limit. Keep the
     // worker depth bounded even if the caller requested a deeper retry.
     let main_depth = cfg.max_depth
+    // Without regions all expressions are there, and the second engine of each worker reads them where that puts them.
+    if cfg.num_threads <= 1 || env.regions.list.len() == 0 { settle_exprs(mut env.base_exprs) }
     if cfg.num_threads > 1 && cfg.max_depth > DEFAULT_TC_DEPTH { cfg.max_depth = DEFAULT_TC_DEPTH }
-    let stats = loop {
-        try { break check_env_with_progress(env, cfg, progress_step)? } catch {
+    let stats = if streamed {
+        let keep_eq = if cfg.fast_exit { env.decls.len() } else { 0 }
+        let (checked_up_to, deferred, by_second) = hc2_stream_collect(cfg.num_threads, keep_eq)
+        let first_try: Option<CheckStats> = try {
+            .Some(check_env_streamed(env, cfg, checked_up_to, deferred, move by_second)?)
+        } catch {
             e => {
-                // Which limits a checker runs into depends on what it remembers, and each of
-                // several has seen only a part of the declarations. One thread decides then,
-                // which also needs the least memory.
-                let limited = cfg.num_threads > 1 && (e.kind == "ResourceLimit" || e.kind == "MemoryLimit")
-                if !limited { fail e }
-                cfg.num_threads = 1
-                cfg.max_depth = main_depth
-                if args.verbose { print_err("retrying on the main thread after a worker resource limit") }
-                if args.verbose && env.regions.list.len() > 0 { print_err("putting all expressions into memory") }
-                env.complete()
+                hc2_stream_done(4)
+                if e.kind == BARE_APPS {
+                    if args.verbose { print_err("the second engine has no room") }
+                    add_spines(mut env)
+                    .None
+                } else {
+                    let limited = cfg.num_threads > 1 && (e.kind == "ResourceLimit" || e.kind == "MemoryLimit")
+                    if !limited { fail e }
+                    cfg.num_threads = 1
+                    cfg.max_depth = main_depth
+                    if args.verbose { print_err("retrying on the main thread after a worker resource limit") }
+                    .None
+                }
             }
         }
+        match move first_try {
+            .Some(s) => move s,
+            .None => check_with_retries(mut env, mut cfg, main_depth, progress_step, args.verbose)?,
+        }
+    } else {
+        check_with_retries(mut env, mut cfg, main_depth, progress_step, args.verbose)?
     }
-    let check_ns = std.perf.now_ns() - t_check_0
+    let check_ns = if streamed && parse_end_at > t_parse_0 { std.perf.now_ns() - parse_end_at } else { std.perf.now_ns() - t_check_0 }
     let total_ns = std.perf.now_ns() - t_total_0 + compile_ns + export_ns
     if args.verbose && cfg.num_threads <= 1 {
         let n = stats.gave_up
         print_err("the fast engine gave up $n times")
+    }
+    if args.verbose {
+        for w in 0..stats.by_second.len() {
+            let n = stats.by_second[w]
+            print_err("the second engine accepted $n declarations in worker $w")
+        }
     }
     if args.mem_stats {
         print_mem("after checking")
@@ -406,8 +909,9 @@ fn check_ndjson_file(
             print_line("  axioms declared: $ax_list")
         }
     }
-    // The tables would be given back one text at a time.
-    if !show_lean_times && cfg.num_threads <= 1 { Pages.exit(0) }
+    // The tables would be given back one text at a time; keep `env` alive until exit so it is not dropped first.
+    if !show_lean_times && !args.mem_stats { Pages.exit(0) }
+    if env.decls.len().black_box() == 0 { return }
 }
 
 fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks, Pages } {
@@ -438,6 +942,7 @@ fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
         only_decl: parsed.only_decl.clone(),
         poison: parsed.poison,
         huge_bytes: 0,
+        fast_exit: false,
     }
     let huge = HugePages.new(parsed.huge_pages)
 

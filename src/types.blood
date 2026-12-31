@@ -71,6 +71,7 @@ pub const DECL_IND: u8 = 5
 pub const DECL_CTOR: u8 = 6
 pub const DECL_REC: u8 = 7
 
+@repr(C) // for scripts/fast_parser.c, as the next one
 @derive(Copy, std.Eq)
 pub struct NameNode {
     pub pre: u32,
@@ -134,7 +135,7 @@ pub struct ExprNode {
     pub flags: u8,
     pub tag: u8,
     // Of a loaded expression: odd if it has several parents, so that caches may help, and
-    // SHARED_ONCE if it has one.
+    // SHARED_ONCE if it has one. scripts/hc2.c compares this and the tag at once.
     pub shared: u8,
 }
 
@@ -149,7 +150,8 @@ const ID_STEP: u32 = 4
 // Ids from this place on would not fit, or be taken for NONE_U32.
 const MAX_EXPRS: u64 = 0x3fffffff
 
-// The place of the expression with that id.
+// The place of the expression with that id. scripts/build_optimized.py has addresses computed
+// from the id itself instead.
 @inline(always)
 pub fn expr_index(id: u64) -> u64 { id >> 2 }
 
@@ -320,6 +322,20 @@ pub fn KnownNames.empty() -> KnownNames {
         quot_ind: NONE_U32,
         last_root: 0,
     }
+}
+
+// Whether all names here that have no prefix are known, so that no other such name can be one.
+pub fn KnownNames.has_all_roots(k: KnownNames) -> bool {
+    k.nat != NONE_U32
+        && k.bool_ty != NONE_U32
+        && k.byte_array != NONE_U32
+        && k.array_ty != NONE_U32
+        && k.uint8_ty != NONE_U32
+        && k.string_ty != NONE_U32
+        && k.char_ty != NONE_U32
+        && k.list_ty != NONE_U32
+        && k.eq_ty != NONE_U32
+        && k.quot_ty != NONE_U32
 }
 
 @derive(Copy, std.Eq)

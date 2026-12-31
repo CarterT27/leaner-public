@@ -129,7 +129,7 @@ fn DefBits.check_and_mark_slow(mut b: DefBits, idx: u64, vec_len: u64, kind: str
 }
 
 // The names so far, to reject one that is bound to two ids: (NAME_STR, pre, str)
-// or (NAME_NUM, pre, num). Open addressing.
+// or (NAME_NUM, pre, num). Open addressing. scripts/fast_parser.c adds to it too.
 @repr(C)
 struct NameSet {
     slots: Vec<u64>, // hash << 32 | NameId, or 0 (NAME_ANON is never added)
@@ -321,6 +321,10 @@ struct Scratch {
     linked: u64, // entries in use
     blank: Vec<ExprNode>, // for making base_exprs longer
     odd: Vec<u32>, // the expressions with that mark
+    long_names: Vec<u32>, // for fast_run
+    limit: u64, // fast_run may go on up to here beyond next.end
+    fast: bool, // whether read_lines has read any lines
+    all_roots: u64, // 1 if no name without a prefix can be one for register_known_name any more
 }
 
 // What a reader of a part has to leave open, because it depends on the lines before.
@@ -358,6 +362,10 @@ fn Scratch.new() -> Scratch {
         linked: 0,
         blank: [],
         odd: [],
+        long_names: [],
+        limit: 0,
+        fast: false,
+        all_roots: 0,
     }
 }
 
@@ -997,8 +1005,8 @@ fn blank_expr() -> ExprNode {
 }
 
 // Makes room for `n` expressions. All of it is zero, which costs nothing before it
-// is used. With what malloc puts before it a large table is a whole number of huge pages. Linux has
-// such a mapping start with one.
+// is used. With what malloc puts before it a large table is a whole number of huge pages. Linux has such
+// a mapping start with one, and set_apart can only move huge pages as they are from there.
 fn blank_exprs(mut env: Env, mut sc: Scratch, n: u64) {
     let all = if n < 131_072 { n } else { n | 65_535 }
     env.base_exprs = Vec.filled<ExprNode>(all, blank_expr())
@@ -1073,7 +1081,7 @@ fn proj_mark(name: u32, field: u32) -> u32 { name * 64 + field }
 // change the two lowest bits, which are the same in all ids. No two pairs have the same number,
 // and none has 0: ids of what is looked for are below 4 * COPY_IDS, so either part is from
 // -4 up to less than 2^30, and KEY_BY is above the difference of any two. KEY_FROM is for the pairs
-// of variables.
+// of variables. fast_parser.c has the same.
 const KEY_BY: i64 = 1_540_483_477
 const KEY_FROM: i64 = 8
 @overflow(wrap)
@@ -1082,6 +1090,7 @@ fn copy_key(a: u32, b: u32) -> u64 { (a.to_i32().to_i64() * KEY_BY + b.to_i32().
 
 // The first place to look for an expression in a table whose last place is `last`. `more` is 0
 // if it is no projection. The two lowest bits of a key say next to nothing, and a place has 8 words.
+// fast_parser.c has the same.
 @overflow(wrap)
 @inline(always)
 fn copy_slot(key: u64, more: u32, last: u64) -> u64 { ((key + more.to_u64() * 4) * 2) & last }
@@ -1189,7 +1198,8 @@ fn find_proj(mut copies: [u32], mut linked: u64, last: u64, id: u64, a: u32, nam
 
 // The bits of `x` at the places where `m` has one, next to each other from bit 0 on.
 // For two pairs these are the same if and only if they share and interleave their
-// variables in the same way. (That is same_merge.)
+// variables in the same way. (That is same_merge.) build_optimized.py replaces the
+// body by the instruction that does this, so it has to stay a function of its own.
 @overflow(wrap)
 @inline(always)
 fn gather_bits(x: u64, m: u64) -> u64 {
@@ -1209,12 +1219,13 @@ fn gather_bits(x: u64, m: u64) -> u64 {
 }
 
 // The bytes of either half of `x` at the places that `at` has for that half, and 0 where
-// it has 128. No place may be from 16 to 127.
+// it has 128. No place may be from 16 to 127. build_optimized.py replaces the body by the
+// one instruction that does this.
 @inline(always)
 fn pick_bytes(x: simd<u8, 32>, at: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.swizzle(x, at) }
 
 // Ten times the first of each two bytes and the second, which are digits, as numbers of 16
-// bits.
+// bits. build_optimized.py does the same with these.
 @overflow(wrap)
 @inline(always)
 fn digit_pairs(x: simd<u8, 32>) -> simd<i16, 16> {
@@ -1332,6 +1343,24 @@ fn spine_of(f: ExprNode, a: u32, arg: ExprNode) -> (u32, u8, u8) {
     (c, n, if arg.tag == EXPR_BVAR && arg.a < 62 { arg.a.to_u8() + 1 } else { 0 })
 }
 
+// scripts/fast_parser.c leaves out what spine_of gives, which hc2.c has no use for. hc.blood takes
+// such an application as one with too many arguments to be counted. That is slower, so if it is
+// going to check everything this comes first.
+@inline(never)
+pub fn add_spines(mut env: Env) {
+    let xs = env.base_exprs.items.slice_mut(0, env.base_exprs.len())
+    for i in 0..xs.len() {
+        let e = xs[i]
+        if e.tag == EXPR_APP {
+            let (c, n, v) = spine_of(xs[expr_index(e.a.to_u64())], e.a, xs[expr_index(e.b.to_u64())])
+            xs[i].c = c
+            xs[i].flags = (e.flags & (FLAG_HAS_FVAR | FLAG_HAS_PARAM_UNIV)) | n
+            xs[i].arg = v
+        }
+    }
+    env.bare_apps = false
+}
+
 // The flags for an application of `f`, which is not one itself.
 @inline(always)
 pub fn head_flags(f: ExprNode) -> u8 {
@@ -1344,12 +1373,13 @@ pub fn head_flags(f: ExprNode) -> u8 {
     }
 }
 
-// The flags and the kind * 256, which are next to each other.
+// The flags and the kind * 256, which are next to each other. scripts/build_optimized.py
+// makes this one load.
 @overflow(wrap)
 @inline(always)
 fn kind_and_flags(e: ExprNode) -> u16 { e.flags.to_u16() | (e.tag.to_u16() << 8) }
 
-// For in_table see hc.blood. In this file
+// The optimized build has no check of an index that comes from in_table, see hc.blood. In this file
 // the index is no hash but the place of an expression (or in app_run also one in the text), so what
 // makes it less than xs.len() has to have been checked before. In the next three that is so because the id of a part is below `id`,
 // that of the expression, whose place is below xs.len(): app_run and binder_run have checked both.
@@ -1554,6 +1584,7 @@ fn finish_exprs(mut env: Env, sc: Scratch) {
     let n = sc.defined_exprs.dense_len
     env.base_exprs.truncate(n)
     env.indexed = true
+    env.bare_apps = sc.fast
     let xs = env.base_exprs.items.slice_mut(0, n)
     for id in sc.odd.view_of() {
         let m = xs[id.to_u64()].info
@@ -3166,8 +3197,75 @@ fn NextLine.new() -> NextLine {
     NextLine { at: 0, id: 0, ten: 0, hundred: 0, end: 0, tail: [0; 32], done: 0 }
 }
 
+// What scripts/fast_parser.c gets with NextLine, and gives back.
+@repr(C)
+struct FastRun {
+    width: u64, // digits of the line's own id
+    names: u64, // how many are defined
+    linked: u64, // Scratch.linked
+    lines: u64, // how many lines it read that make no expression
+    block_order: u32, // of the next declaration
+    last_root: u32, // Env.known.last_root
+    all_roots: u64, // Scratch.all_roots
+    limit: u64, // Scratch.limit
+    longs: u64, // how much it put in long_names
+}
+
+const MIN_ODD: u64 = 8000 // it stops at the end of a thousand if there is no room for one more
+const MAX_LONG: u64 = 4096 // four for each name, for which see fast_run
+
 // So many ids are prepared at once when there are that many already.
 const MANY_IDS: u64 = 100_000
+
+// Reads the common lines from st.at on, as the functions below do, and returns whether there were
+// any. build_optimized.py has it call leaner_read_lines in scripts/fast_parser.c. Here it reads
+// none, and those functions do.
+@overflow(wrap)
+@inline(never)
+fn read_lines(d: [u8], mut xs: [ExprNode], mut copies: [u32], mut odd: Vec<u32>, mut longs: [u32], mut names: Vec<NameNode>, mut strs: Vec<str>, mut nums: Vec<u64>, mut us: Vec<u32>, mut decls: Vec<DeclEntry>, mut lparams: Vec<u32>, mut decl_names: Vec<u32>, mut by_name: Vec<u32>, mut name_set: NameSet, mut name: NextName, levels: [LevelNode], levels_known: u64, mut st: NextLine, mut run: FastRun) -> bool {
+    let _ = d.len() + xs.len() + copies.len() + odd.len() + longs.len() + names.len() + strs.len() + nums.len() + us.len()
+    let _ = decls.len() + lparams.len() + decl_names.len() + by_name.len() + name_set.count + name.id + levels.len() + levels_known + st.at + run.width
+    false
+}
+
+// Calls it for expression sc.next.id < sc.next.end. All ids below sc.limit have their places, and
+// `copies` has room for them. Any Vec is only filled up to its capacity: the line for which one has
+// to grow is left to the functions below. A text that its str would have to allocate is not there
+// yet: it gives the index in name_strs, how long it is, and the lower and upper half of where it is.
+@inline(always)
+fn fast_run(mut env: Env, d: [u8], mut sc: Scratch, mut block_order: u32, mut line_no: u64) -> bool {
+    if sc.odd.cap() - sc.odd.len() < MIN_ODD {
+        sc.odd.reserve(MIN_ODD)
+        if sc.long_names.len() == 0 { sc.long_names = Vec.filled<u32>(MAX_LONG, 0) }
+    }
+    let run = FastRun { width: sc.shapes.width, names: dense_len(sc.defined_names), linked: sc.linked, lines: 0, block_order, last_root: env.known.last_root, all_roots: sc.all_roots, limit: sc.limit, longs: 0 }
+    let xs = env.base_exprs.items.slice_mut(0, env.base_exprs.len())
+    let copies = sc.copies.items.slice_mut(0, sc.copies.len())
+    let longs = sc.long_names.items.slice_mut(0, sc.long_names.len())
+    if !read_lines(d, mut xs, mut copies, mut sc.odd, mut longs, mut env.names, mut env.name_strs, mut env.name_nums, mut env.base_us_pool, mut env.decls, mut env.decl_lparams_pool, mut env.decl_names_pool, mut env.decl_by_name, mut sc.name_set, mut sc.name, env.base_levels.view_of(), dense_len(sc.defined_levels), mut sc.next, mut run) { return false }
+    sc.fast = true
+    sc.linked = run.linked
+    sc.defined_names.dense_len = run.names
+    block_order = run.block_order
+    line_no += run.lines
+    if run.longs > 0 { long_texts(mut env, d, sc.long_names.view_of()[0..run.longs]) }
+    true
+}
+
+@inline(never)
+fn long_texts(mut env: Env, d: [u8], longs: [u32]) {
+    let i = 0u64
+    while i < longs.len() {
+        let from = longs[i + 2].to_u64() | (longs[i + 3].to_u64() << 32)
+        // That it is UTF-8 has been looked at there, but this costs little.
+        let ok = try {
+            env.name_strs[longs[i].to_u64()] = std.bytes.to_str(d[from..from + longs[i + 1].to_u64()])?
+            true
+        } catch { std.Malformed { .. } => false }
+        must(ok)
+        i += 4
+    }
+}
 
 // Counts one line.
 @overflow(wrap)
@@ -3212,13 +3310,14 @@ fn next_ids(mut env: Env, mut sc: Scratch) -> bool {
         i -= 1
     }
     std.simd.u8x32.store(std.simd.u8x32.wrapping_add(load32(sc.shapes.tab.view_of(), TAB_TAIL), load32(digits, 0)), mut sc.next.tail, 0)
-    let limit = sc.next.end
+    sc.limit = sc.next.end
     if sc.mode == READ_ALL && id >= MANY_IDS {
-        limit = id - id % MANY_IDS + MANY_IDS
-        if limit > FAST_MAX_ID { limit = FAST_MAX_ID }
+        // A thousand at a time is a call each for fast_run.
+        sc.limit = id - id % MANY_IDS + MANY_IDS
+        if sc.limit > FAST_MAX_ID { sc.limit = FAST_MAX_ID }
     }
-    grow_exprs(mut env, mut sc, limit)
-    if sc.mode == READ_ALL { grow_copies(mut sc, limit - sc.next.id) }
+    grow_exprs(mut env, mut sc, sc.limit)
+    if sc.mode == READ_ALL { grow_copies(mut sc, sc.limit - sc.next.id) }
     true
 }
 
@@ -3468,7 +3567,7 @@ fn expr_run(d: [u8], t: [u8], shapes: Shapes, mut xs: [ExprNode], names: u64, mu
     let linked = 0u64
     let odd: Vec<u32> = []
     let us: Vec<u32> = []
-    any_run(d, t, shapes, mut xs, mut none.items.slice_mut(0, 0), mut linked, 0, mut odd, mut us, [], 0, false, names, mut st)
+    any_run(d, t, shapes, mut xs, mut none.items.slice_mut(0, 0), mut linked, 0, mut odd, mut us, [], 0, false, false, names, mut st)
 }
 
 // The same, and completes them as index_other does. Stops at one that uses an
@@ -3482,13 +3581,13 @@ fn whole_run(mut env: Env, d: [u8], mut sc: Scratch) {
     let xs = env.base_exprs.items.slice_mut(0, env.base_exprs.len())
     // As a place is some number & last_copy, the compiler sees that it is in this part.
     let copies = sc.copies.items.slice_mut(0, last_copy + COPY_WORDS)
-    any_run(d, sc.shapes.tab.view_of(), sc.shapes, mut xs, mut copies, mut more, last_copy, mut sc.odd, mut env.base_us_pool, env.base_levels.view_of(), dense_len(sc.defined_levels), true, dense_len(sc.defined_names), mut sc.next)
+    any_run(d, sc.shapes.tab.view_of(), sc.shapes, mut xs, mut copies, mut more, last_copy, mut sc.odd, mut env.base_us_pool, env.base_levels.view_of(), dense_len(sc.defined_levels), true, sc.fast, dense_len(sc.defined_names), mut sc.next)
     sc.linked += more
 }
 
 @overflow(wrap)
 @inline(always)
-fn any_run(d: [u8], t: [u8], shapes: Shapes, mut xs: [ExprNode], mut copies: [u32], mut linked: u64, last_copy: u64, mut odd: Vec<u32>, mut us: Vec<u32>, levels: [LevelNode], known: u64, whole: bool, names: u64, mut st: NextLine) {
+fn any_run(d: [u8], t: [u8], shapes: Shapes, mut xs: [ExprNode], mut copies: [u32], mut linked: u64, last_copy: u64, mut odd: Vec<u32>, mut us: Vec<u32>, levels: [LevelNode], known: u64, whole: bool, fast: bool, names: u64, mut st: NextLine) {
     let n = d.len()
     let end = st.end
     if n < FAST_WINDOW || t.len() != TAB_LEN || end > xs.len() { return }
@@ -3512,6 +3611,8 @@ fn any_run(d: [u8], t: [u8], shapes: Shapes, mut xs: [ExprNode], mut copies: [u3
             binder_run(d, t, shapes, mut xs, mut copies, mut linked, last_copy, mut odd, whole, names, end, mut q, mut id, mut ten, mut hundred, mut tail, true)
         } else if w[2] == 'c' && whole {
             const_run(d, t, shapes.width & 15, mut xs, mut us, levels, known, names, mut q, mut id, mut ten, mut hundred, mut tail)
+            // What follows is for read_lines.
+            if fast { break }
         }
         if q == at { break }
     }
@@ -3940,8 +4041,8 @@ fn NextName.carry(mut n: NextName) {
 }
 
 // Reads name lines, of which there are three or four in a row on average. Stops before a
-// line of another kind, or one that name_line does not take.
-// Returns how many it read.
+// line of another kind, or one that name_line does not take, or after one if there is read_lines
+// for more. Returns how many it read.
 @overflow(wrap)
 @inline(never)
 fn name_lines(mut env: Env, d: [u8], mut sc: Scratch) -> u64 {
@@ -3950,6 +4051,7 @@ fn name_lines(mut env: Env, d: [u8], mut sc: Scratch) -> u64 {
         let w = d[sc.next.at + 18..sc.next.at + 82]
         if w[2] != 'i' || w[3] != 'n' || !name_line(mut env, d, mut sc) { break }
         n += 1
+        if sc.fast { break }
     }
     n
 }
@@ -4017,6 +4119,8 @@ fn name_line(mut env: Env, d: [u8], mut sc: Scratch) -> bool {
             if !sc.name_set.add(env, id.to_u32(), str_name_hash(pre.to_u32(), s), NAME_STR, pre.to_u32(), s, 0) { return false }
             if pre.to_u32() <= env.known.last_root && maybe_known_name(s) {
                 env.register_known_name(id.to_u32(), pre.to_u32(), s)
+                // Each is there once, or the set of names would have it twice.
+                if env.known.has_all_roots() { sc.all_roots = 1 }
             }
         }
         env.names.push(NameNode { pre: pre.to_u32(), last: ((env.name_strs.len() << 1) | 1).to_u32() })
@@ -4252,6 +4356,7 @@ fn parse_fast_lines(mut env: Env, d: [u8], mut pos: u64, mut sc: Scratch, mut bl
     }
     sc.next.at = pos - 18
     while sc.next.at <= n - FAST_WINDOW {
+        if sc.next.id < sc.next.end && fast_run(mut env, d, mut sc, mut block_order, mut line_no) { continue }
         let at = sc.next.at
         let w = d[at + 18..at + 82]
         let kind = w[2]
@@ -4873,6 +4978,25 @@ pub fn StreamParser.feed_chunk(mut sp: StreamParser, chunk: [u8]) fails { Kernel
     let slice_end = last_nl + 1
     parse_numbered(mut sp.env, mut sp.sc, mut sp.block_order, mut sp.line_no, chunk[start..slice_end], false)?
     sp.carry.push_bytes(chunk[slice_end..clen])
+}
+
+pub fn StreamParser.dense_exprs(sp: StreamParser) -> u64 {
+    sp.sc.defined_exprs.dense_len
+}
+
+pub fn StreamParser.has_gaps(sp: StreamParser) -> bool {
+    sp.sc.defined_exprs.has_gaps || sp.sc.defined_names.has_gaps || sp.sc.defined_levels.has_gaps
+}
+
+pub fn StreamParser.drop_copies(mut sp: StreamParser) {
+    sp.sc.copies = []
+}
+
+pub fn StreamParser.flush_carry(mut sp: StreamParser) fails { KernelError } {
+    if sp.carry.len() > 0 {
+        parse_numbered(mut sp.env, mut sp.sc, mut sp.block_order, mut sp.line_no, sp.carry.view_of(), false)?
+        sp.carry.clear()
+    }
 }
 
 pub fn StreamParser.finish(move sp: StreamParser) -> Env fails { KernelError } {

@@ -8,6 +8,7 @@ pub struct CheckConfig {
     pub only_decl: str,
     pub poison: bool, // for tests: spoil the expressions of each region after it is checked
     pub huge_bytes: u64, // how much of all workers' tables may take huge pages
+    pub fast_exit: bool, // caller exits immediately after check_env returns, so skip freeing shared tables
 }
 
 pub fn CheckConfig.default() -> CheckConfig {
@@ -19,6 +20,7 @@ pub fn CheckConfig.default() -> CheckConfig {
         only_decl: "",
         poison: false,
         huge_bytes: 0,
+        fast_exit: false,
     }
 }
 
@@ -34,6 +36,8 @@ pub struct CheckStats {
     pub recs_checked: u64,
     // How often the fast engine left a declaration to the slow checker, if there is one worker.
     pub gave_up: u64,
+    // How many declarations the second engine did (see hc2.blood), for each worker. Empty if there is none.
+    pub by_second: Vec<u64>,
     pub axiom_names: Vec<str>,
 }
 
@@ -49,6 +53,7 @@ fn CheckStats.empty() -> CheckStats {
         ctors_checked: 0,
         recs_checked: 0,
         gave_up: 0,
+        by_second: [],
         axiom_names: [],
     }
 }
@@ -163,7 +168,7 @@ fn hc_accepts(mut hc: Hc, env: Env, decl: DeclEntry, max_allowed: u32) -> bool n
     !hc.off && env.indexed
         && decl.block_order > 0 && decl.block_order < env.open_order
         && (!hc.window.on || (is_closed(env, decl.type_expr) && (!has_body(decl) || is_closed(env, decl.value_expr))))
-        && hc.check_decl(env, decl, max_allowed)
+        && (hc.second.accepts(max_allowed) || hc.check_decl(env, decl, max_allowed))
 }
 
 fn check_single_decl_inner(
@@ -225,11 +230,15 @@ fn check_single_decl_inner(
 
 // Large, so it is made in a frame that is gone once checking starts.
 @inline(never)
-fn fast_engine(env: Env, cfg: CheckConfig) -> Vec<Hc> needs { Pages } {
+fn fast_engine(env: Env, cfg: CheckConfig, move second: Hc2) -> Vec<Hc> needs { Pages } {
     let v = Vec.with_capacity<Hc>(1)
-    v.push(Hc.for_workers(env, cfg.num_threads))
-    v[0].huge = if cfg.num_threads > 1 { cfg.huge_bytes / cfg.num_threads } else { cfg.huge_bytes }
-    v[0].ask_huge()
+    v.push(if second.on { Hc.for_rest(env, cfg.num_threads) } else { Hc.for_workers(env, cfg.num_threads) })
+    // The second engine has used what there is, and leaves too little for these tables to be worth it.
+    if !second.on {
+        v[0].huge = if cfg.num_threads > 1 { cfg.huge_bytes / cfg.num_threads } else { cfg.huge_bytes }
+        v[0].ask_huge()
+    }
+    v[0].second = move second
     v
 }
 
@@ -245,6 +254,7 @@ fn check_single_decl(
     // A caller who raises the limit provides the stack for it.
     if cfg.max_depth > DEFAULT_TC_DEPTH { hc.max_depth = HC_MAX_DEPTH + cfg.max_depth + cfg.max_depth / 8 }
     let decl = env.decls[decl_id.to_u64()]
+    hc.second.decl = decl_id
     if hc.window.on {
         decl.type_expr = hc.window.type_of(env, decl_id)
         if has_body(decl) { decl.value_expr = hc.window.value_of(env, decl_id) }
@@ -317,9 +327,15 @@ struct InOrder {
     ind: IndDirect,
     left: Vec<u32>, // blocks to validate in full
     next: u64, // the first of them that has not been
+    tables: Hc2Tables, // what the second engine reads
 }
 
 fn InOrder.new(env: Env, cfg: CheckConfig) -> InOrder needs { Pages } fails { KernelError } {
+    // The engine for one thread needs the expressions set apart, as they are not if several were asked for.
+    let one = cfg.num_threads <= 1
+    let tables = if env.indexed { Hc2Tables.make(env, if one { 0 } else { 1 }, cfg.huge_bytes) } else { Hc2Tables.none() }
+    let second = if one { Hc2.begin(tables) } else { Hc2.begin_worker(tables, 1) }
+    needs_spines(env, second.on)?
     let tc = TypeChecker.new(env)
     let left: Vec<u32> = []
     if blocks_in_place(env) {
@@ -339,8 +355,26 @@ fn InOrder.new(env: Env, cfg: CheckConfig) -> InOrder needs { Pages } fails { Ke
         validate_inductives(env)?
         validate_recursors(env)?
     }
-    let hc = fast_engine(env, cfg)
-    InOrder { tc: move tc, hc: move hc, ind: IndDirect.new(false), left: move left, next: 0 }
+    let hc = fast_engine(env, cfg, move second)
+    InOrder { tc: move tc, hc: move hc, ind: IndDirect.new(false), left: move left, next: 0, tables: move tables }
+}
+
+// Checks declaration `i` and perhaps some after it, but none from `end` on. Returns the next one.
+@inline(always)
+fn InOrder.run(mut o: InOrder, env: Env, i: u64, end: u64, cfg: CheckConfig) -> u64 needs { Pages } fails { KernelError } {
+    if o.hc[0].second.on && cfg.num_threads <= 1 && cfg.max_depth >= DEFAULT_TC_DEPTH {
+        let stop = end
+        if o.next < o.left.len() {
+            let block = env.ind_block_starts[o.left[o.next].to_u64()].to_u64()
+            if block < stop { stop = block }
+        }
+        if i < stop {
+            let at = o.hc[0].second.accepts_from(i, stop)
+            if at > i { return at }
+        }
+    }
+    o.check(env, i, cfg)?
+    i + 1
 }
 
 fn InOrder.check(mut o: InOrder, env: Env, i: u64, cfg: CheckConfig) needs { Pages } fails { KernelError } {
@@ -358,6 +392,7 @@ fn InOrder.check(mut o: InOrder, env: Env, i: u64, cfg: CheckConfig) needs { Pag
         check_single_decl(mut o.tc, mut o.hc[0], env, i.to_u32(), cfg)?
     } catch {
         e => {
+            o.hc[0].second.give_back()
             blocks_first(env, KernelError.make(e.kind, e.msg))?
         }
     }
@@ -473,70 +508,32 @@ fn record_failure(
     }
 }
 
-// Neighbouring declarations share most of their terms, and so do those of one part of a library. So each worker
-// has a stripe of them, which it takes in order, a few at a time. A worker whose stripe is done takes over the later
-// half of the longest that is left. A stripe is two numbers in the list: its next declaration and its end.
-const BITE: u64 = 256
+// Workers claim contiguous chunks in ascending topological order. Monotonic order avoids
+// lowering `G.max_order` (which would clear a worker's private hc2 tables) and lets earlier
+// declarations warm the shared caches before later declarations use them.
+const MIN_CHUNK: u64 = 64
+const MAX_CHUNK: u64 = 8192
 
-fn stripes_of(start: u64, end: u64, workers: u64) -> Vec<u64> {
-    let v = Vec.with_capacity<u64>(workers * 2)
-    let w = 0u64
-    while w < workers {
-        v.push(start + (end - start) / workers * w)
-        v.push(if w + 1 == workers { end } else { start + (end - start) / workers * (w + 1) })
-        w += 1
-    }
-    v
-}
-
-// The next declarations for worker `w`, as their two ends, or nothing if there are none before `stop`.
-fn next_run(stripes: view std.sync.Mutex<Vec<u64>>, w: u64, stop: u64) -> (u64, u64) {
-    let from = 0u64
-    let to = 0u64
-    stripes.with({ mut s =>
-        let lo = s[2 * w]
-        let hi = if s[2 * w + 1] < stop { s[2 * w + 1] } else { stop }
-        if lo >= hi {
-            let best = 0u64
-            let most = 0u64
-            let v = 0u64
-            while 2 * v < s.len() {
-                let end = if s[2 * v + 1] < stop { s[2 * v + 1] } else { stop }
-                if end > s[2 * v] && end - s[2 * v] > most {
-                    most = end - s[2 * v]
-                    best = v
-                }
-                v += 1
-            }
-            if most > 0 {
-                lo = s[2 * best] + most / 2
-                hi = s[2 * best + 1]
-                s[2 * best + 1] = lo
-                s[2 * w] = lo
-                s[2 * w + 1] = hi
-                if hi > stop { hi = stop }
-            }
-        }
-        if lo < hi {
-            from = lo
-            to = if hi - lo > BITE { lo + BITE } else { hi }
-            s[2 * w] = to
-        }
-    })
-    (from, to)
+fn chunk_size_for(total: u64, workers: u64) -> u64 {
+    let per = total / (workers * 2)
+    std.num.clamp(per, MIN_CHUNK, MAX_CHUNK)
 }
 
 fn check_worker(
     env: Env,
     cfg: CheckConfig,
+    tables: Hc2Tables,
     worker: u64,
-    stripes: view std.sync.Mutex<Vec<u64>>,
+    next: std.sync.Atomic<u64>,
+    range_end: u64,
+    chunk: u64,
     first_failed: std.sync.Atomic<u64>,
     first_err: view std.sync.Mutex<Option<KernelError>>,
 ) needs { Pages } {
     let tc = TypeChecker.new(env)
-    let hc = fast_engine(env, cfg)
-    check_runs(mut tc, mut hc[0], env, cfg, worker, stripes, first_failed, first_err)
+    let hc = fast_engine(env, cfg, Hc2.begin_worker(tables, cfg.num_threads))
+    check_runs(mut tc, mut hc[0], env, cfg, next, range_end, chunk, first_failed, first_err)
+    hc[0].second.end(tables, worker)
 }
 
 fn check_runs(
@@ -544,17 +541,29 @@ fn check_runs(
     mut hc: Hc,
     env: Env,
     cfg: CheckConfig,
-    worker: u64,
-    stripes: view std.sync.Mutex<Vec<u64>>,
+    next: std.sync.Atomic<u64>,
+    range_end: u64,
+    chunk: u64,
     first_failed: std.sync.Atomic<u64>,
     first_err: view std.sync.Mutex<Option<KernelError>>,
 ) needs { Pages } {
     loop {
         // What is past a failure is left alone. The declarations before it are still checked.
-        let (i, end) = next_run(stripes, worker, first_failed.load(.Relaxed))
-        if i == end { return }
+        let stop = first_failed.load(.Relaxed)
+        let hi = if range_end < stop { range_end } else { stop }
+        let i = next.fetch_add(chunk, .Relaxed)
+        if i >= hi { return }
+        let end = if hi - i > chunk { i + chunk } else { hi }
         while i < end {
             if i >= first_failed.load(.Relaxed) { break }
+            // What the second engine accepts by itself needs nothing else, as for one thread.
+            if hc.second.on && cfg.max_depth >= DEFAULT_TC_DEPTH {
+                let at = hc.second.accepts_from(i, end)
+                if at > i {
+                    i = at
+                    continue
+                }
+            }
             try {
                 check_single_decl(mut tc, mut hc, env, i.to_u32(), cfg)?
             } catch {
@@ -568,27 +577,56 @@ fn check_runs(
     }
 }
 
+// What the second engines of all workers read, see hc2.blood.
+fn worker_tables(env: Env, cfg: CheckConfig) -> Hc2Tables needs { Pages } {
+    if env.indexed { Hc2Tables.make(env, cfg.num_threads, cfg.huge_bytes) } else { Hc2Tables.none() }
+}
+
+// An engine that this thread keeps while the workers run, so that what they share is made once: each of them
+// would make it if it was the first, and the last would give it up. Without one the workers cannot have theirs.
+fn keep_engine(env: Env, cfg: CheckConfig, tables: Hc2Tables) -> Hc2 fails { KernelError } {
+    let kept = Hc2.begin_worker(tables, cfg.num_threads)
+    if env.bare_apps && !kept.on {
+        kept.give_back()
+        needs_spines(env, false)?
+    }
+    kept
+}
+
+// The kind of an error that says nothing about the export: add_spines has to come first.
+pub const BARE_APPS: str = "BareApps"
+
+fn needs_spines(env: Env, second: bool) fails { KernelError } {
+    if env.bare_apps && !second { fail KernelError.make(BARE_APPS, "the fast engine needs add_spines") }
+}
+
+fn accepted_by(t: Hc2Tables) -> Vec<u64> {
+    let v: Vec<u64> = []
+    while v.len() < t.accepted.len() { v.push(load_at(t.accepted, v.len())) }
+    v
+}
+
 // Checks the declarations from `start` to `end` on all workers. If one is not closed, those
 // after its block are only looked at if it passes, which it does not: nothing uses it before.
-fn check_parallel(env: Env, cfg: CheckConfig, start: u64, end: u64) needs { std.tasks.Tasks, Pages } fails { KernelError } {
+fn check_parallel(env: Env, cfg: CheckConfig, tables: Hc2Tables, start: u64, end: u64) needs { std.tasks.Tasks, Pages } fails { KernelError } {
     let from = start
     if env.open_order != NONE_U32 {
         let i = start
         while i < end && env.decls[i].block_order <= env.open_order { i += 1 }
-        if i > start { check_range(env, cfg, start, i)? }
+        if i > start { check_range(env, cfg, tables, start, i)? }
         from = i
     }
-    if from < end { check_range(env, cfg, from, end)? }
+    if from < end { check_range(env, cfg, tables, from, end)? }
 }
 
-fn check_range(env: Env, cfg: CheckConfig, start: u64, end: u64) needs { std.tasks.Tasks, Pages } fails { KernelError } {
-    let stripes: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new(stripes_of(start, end, cfg.num_threads))
+fn check_range(env: Env, cfg: CheckConfig, tables: Hc2Tables, start: u64, end: u64) needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    let next = std.sync.Atomic.new(start)
+    let chunk = chunk_size_for(end - start, cfg.num_threads)
     let first_failed = std.sync.Atomic.new(NO_FAILURE)
     let first_err: std.sync.Mutex<Option<KernelError>> = std.sync.Mutex.new(.None)
     std.tasks.parallel_for(cfg.num_threads, { wid =>
-        check_worker(env, cfg, wid, stripes, first_failed, first_err)
+        check_worker(env, cfg, tables, wid, next, end, chunk, first_failed, first_err)
     })
-    let _ = std.sync.Mutex.into_inner(move stripes)
     let err = std.sync.Mutex.into_inner(move first_err)
     if err is .Some(e) {
         fail e
@@ -696,20 +734,80 @@ fn check_in_steps(env: Env, cfg: CheckConfig, step: u64, reached: (u64) -> ()) -
         let o = InOrder.new(env, cfg)?
         let i = 0u64
         while i < total {
-            o.check(env, i, cfg)?
-            i += 1
+            let end = i - i % step + step
+            i = o.run(env, i, if end < total { end } else { total }, cfg)?
             if i % step == 0 { reached(i) }
         }
+        o.hc[0].second.give_back()
         stats.gave_up = o.hc[0].gave_up
+        if o.tables.on { stats.by_second.push(o.hc[0].second.accepted) }
         return stats
     }
 
+    let tables = worker_tables(env, cfg)
+    let kept = keep_engine(env, cfg, tables)?
     let start = 0u64
     while start < total {
         let end = if step < total - start { start + step } else { total }
-        try { check_parallel(env, cfg, start, end)? } catch { e => blocks_first(env, KernelError.make(e.kind, e.msg))? }
+        let failed: Option<KernelError> = try {
+            check_parallel(env, cfg, tables, start, end)?
+            .None
+        } catch { e => .Some(KernelError.make(e.kind, e.msg)) }
+        if failed is .Some(e) {
+            kept.give_back()
+            blocks_first(env, e)?
+        }
         reached(end)
         start = end
     }
+    if !cfg.fast_exit { kept.give_back() }
+    stats.by_second = accepted_by(tables)
+    stats
+}
+
+// Finishes validation and checking for an export whose declarations [0..checked_up_to) were already
+// screened by streaming hc2 workers, leaving only `deferred` (sorted) and any unpublished tail.
+pub fn check_env_streamed(
+    env: Env,
+    cfg: CheckConfig,
+    checked_up_to: u64,
+    deferred: Vec<u32>,
+    move by_second: Vec<u64>,
+) -> CheckStats needs { std.tasks.Tasks, Pages } fails { KernelError } {
+    let stats = validate_env(env, cfg, false)?
+    if deferred.len() > 0 {
+        let tc = TypeChecker.new(env)
+        let hc = Vec.with_capacity<Hc>(1)
+        hc.push(Hc.for_rest(env, cfg.num_threads))
+        for i in 0..deferred.len() {
+            let d = deferred[i]
+            try {
+                check_single_decl(mut tc, mut hc[0], env, d, cfg)?
+            } catch {
+                e => { blocks_first(env, KernelError.make(e.kind, e.msg))? }
+            }
+        }
+    }
+    let total = env.decls.len()
+    if checked_up_to < total {
+        let tables = worker_tables(env, cfg)
+        let kept = keep_engine(env, cfg, tables)?
+        let failed: Option<KernelError> = try {
+            check_parallel(env, cfg, tables, checked_up_to, total)?
+            .None
+        } catch { e => .Some(KernelError.make(e.kind, e.msg)) }
+        if failed is .Some(e) {
+            kept.give_back()
+            blocks_first(env, e)?
+        }
+        if !cfg.fast_exit { kept.give_back() }
+        let more = accepted_by(tables)
+        let w = 0u64
+        while w < by_second.len() && w < more.len() {
+            by_second[w] += more[w]
+            w += 1
+        }
+    }
+    stats.by_second = move by_second
     stats
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds ./leaner for the Lean Kernel Arena, inside its `nix develop` shell. That has Python 3.14 and GCC's
-# libraries. Blood and LLVM come from their releases, for this build alone.
+# Builds ./leaner for the Lean Kernel Arena, inside its `nix develop` shell. That has elan, Python 3.14 and
+# GCC's libraries. Blood and LLVM come from their releases, for this build alone.
 set -euo pipefail
 cd "$(dirname "$0")"
 BLOOD=0.0.28
@@ -8,6 +8,7 @@ BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 # Clang 23 miscompiles some loops before 23.1.8, as Blood warns. nixpkgs had only 23.1.7 on 2026-12-30.
 LLVM=23.1.8
 LLVM_SHA256=d14d3b1a4aa77813d489e79ea27c9dd8f9d560f6be416ece307dffaf8e3a4c0b
+LEAN=leanprover/lean4:v4.37.1   # only exports Init, which the profile is trained on
 
 tools=$PWD/.tools
 rm -rf "$tools"
@@ -28,7 +29,7 @@ blood=$(find "$tools/blood" -name blood -type f -perm -u+x -print -quit)
 python3 - "$tools/llvm.tar.zst" "$tools/llvm" <<'PY'
 import re, sys, tarfile
 from compression import zstd
-wanted = re.compile(r"[^/]+/(bin/(clang|clang-\d+|lld|ld\.lld)|lib/clang/.+)")
+wanted = re.compile(r"[^/]+/(bin/(clang|clang-\d+|lld|ld\.lld|llvm-profdata)|lib/clang/.+)")
 large_window = {zstd.DecompressionParameter.window_log_max: 31}
 with zstd.open(sys.argv[1], options=large_window) as data, tarfile.open(fileobj=data, mode="r|") as archive:
     for member in archive:
@@ -50,4 +51,7 @@ libc=$(cat "$nix/orig-libc")/lib
 } > "$tools/cc/clang"
 chmod +x "$tools/cc/clang"
 
-BLOOD_CC="$tools/cc/clang" "$blood" build --release --opt 3 --lto thin -o "$PWD/leaner"
+elan toolchain install "$LEAN" || true   # fails if it is there already
+lean=$(elan run "$LEAN" lean --print-prefix)
+# Lean's bin has a Clang too, so the one above comes first.
+PATH="$tools/cc:$lean/bin:$PATH" python3 scripts/build_optimized.py --auto-isa --blood "$blood" --clang "$tools/cc/clang" -o leaner

@@ -92,16 +92,21 @@ fn PrimitiveClosure.expr(mut c: PrimitiveClosure, env: Env, d: DeclEntry, id: u3
 const PRELUDES: u64 = 64
 
 fn matches_prelude(mut w: Window, env: Env, name: u32) -> bool needs { Pages } {
+    matches_prelude_scaled(mut w, env, name, false)
+}
+
+// `raw_decls` is true during streaming parse before decl_ids scales DeclEntry.type_expr/value_expr by 4.
+fn matches_prelude_scaled(mut w: Window, env: Env, name: u32, raw_decls: bool) -> bool needs { Pages } {
     let key = (name.to_u64() << 2) | 1
     let known = load_at(env.preludes, name.to_u64() & (PRELUDES - 1))
     if (known & ~2) == key { return (known & 2) != 0 }
-    let ok = compare_prelude(mut w, env, name)
+    let ok = compare_prelude(mut w, env, name, raw_decls)
     store_at(env.preludes, name.to_u64() & (PRELUDES - 1), if ok { key | 2 } else { key })
     ok
 }
 
 @inline(never)
-fn compare_prelude(mut w: Window, env: Env, name: u32) -> bool needs { Pages } {
+fn compare_prelude(mut w: Window, env: Env, name: u32, raw_decls: bool) -> bool needs { Pages } {
     let expected = primitive_digest(env.name_to_str(name), env.format_version, env.lean_version)
     if expected.is_empty() { return false }
     let c = PrimitiveClosure {
@@ -113,12 +118,14 @@ fn compare_prelude(mut w: Window, env: Env, name: u32) -> bool needs { Pages } {
         let id = env.find_decl_id(c.queue[i])
         if id == NONE_U32 { return false }
         let d = w.decl(env, id)
+        let ty = if raw_decls { expr_id(d.type_expr.to_u64()) } else { d.type_expr }
         c.bytes.push_byte(d.kind)
         c.bytes.push_u64_le(d.lparams_len.to_u64())
-        if !c.expr(env, d, d.type_expr, 0) { return false }
+        if !c.expr(env, d, ty, 0) { return false }
         if d.kind == DECL_DEF {
             if d.value_expr == NONE_U32 { d.value_expr = w.value_of(env, id) }
-            if !c.expr(env, d, d.value_expr, 0) { return false }
+            let val = if raw_decls { expr_id(d.value_expr.to_u64()) } else { d.value_expr }
+            if !c.expr(env, d, val, 0) { return false }
         } else if d.kind == DECL_QUOT {
             c.bytes.push_byte(d.quot_kind)
         } else if d.kind == DECL_IND {

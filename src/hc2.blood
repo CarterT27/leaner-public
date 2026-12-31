@@ -1,0 +1,650 @@
+namespace leaner
+
+// The seam to scripts/hc2.c, a second fast engine that only the optimised build has. Blood gives it
+// the tables of the export once and then asks for one declaration at a time. It may accept one or
+// say nothing, in which case hc.blood decides. It changes nothing here, and nothing here changes
+// what it was given: without regions the environment is complete. With several threads each worker
+// has an engine of its own, and all of them read the same tables, which are made before they start.
+
+// A declaration, the struct Decl of scripts/hc2.c.
+@repr(C)
+@derive(Copy)
+struct Hc2Decl {
+    kind: u32, // with what kind of quotient constant, operation of Nat and flags it is, a byte each
+    name: u32,
+    lparams: u32,
+    nparams: u32,
+    ty: u32,
+    value: u32,
+    rank: u32,
+    order: u32,
+    a: u32, // these eight are by kind, see hc2_family
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+}
+
+// What scripts/build_optimized.py replaces by a call of leaner_hc2 in scripts/hc2.c. The first word
+// says what to do, see HC2_BEGIN there: begin with the addresses that follow, or check a declaration, for
+// which it gives 0 if it is right. `engine` is for several threads: how many they are, and then which engine.
+@inline(never)
+fn hc2_call(words: Vec<u64>, engine: u64) -> u64 {
+    let _ = words.len() + engine
+    1
+}
+
+const HC2_BEGIN: u64 = 0
+const HC2_CHECK: u64 = 1
+const HC2_ASK: u64 = 2
+const HC2_ASK_WORKERS: u64 = 3
+const HC2_BEGIN_WORKER: u64 = 4
+const HC2_CHECK_WORKER: u64 = 5
+const HC2_END_WORKER: u64 = 6
+const HC2_CHECK_RANGE: u64 = 7
+const HC2_CHECK_RANGE_WORKER: u64 = 8
+const HC2_STREAM_PREP: u64 = 9
+const HC2_STREAM_BEGIN: u64 = 10
+const HC2_STREAM_PUBLISH: u64 = 11
+const HC2_STREAM_DONE: u64 = 12
+const HC2_STREAM_WORK: u64 = 13
+const HC2_STREAM_COLLECT: u64 = 14
+
+const HC2_EXPRS_ADDR: u64 = 0x70000010
+const STREAM_BEGIN_DECLS: u64 = 16_384
+const STREAM_BATCH_DECLS: u64 = 8192
+
+const HC2_TRIED: u64 = 4_294_967_296
+
+// What the engines read. It stays where it is for as long as one runs.
+pub struct Hc2Tables {
+    pub on: bool,
+    words: Vec<u64>,
+    decls: Vec<Hc2Decl>,
+    levels: Vec<u32>,
+    rules: Vec<u32>,
+    bigs: Vec<u32>,
+    texts: Vec<u32>,
+    accepted: Vec<std.sync.Atomic<u64>>, // how many declarations each worker's engine did, added when it ends
+}
+
+fn Hc2Tables.none() -> Hc2Tables {
+    Hc2Tables { on: false, words: [], decls: [], levels: [], rules: [], bigs: [], texts: [], accepted: [] }
+}
+
+// Without the tables: it is a part of Hc, and with them in it that is copied more often on its way, 0.8 MB of
+// stack each time.
+pub struct Hc2 {
+    pub on: bool,
+    pub decl: u32, // the one to check next
+    refused: u32, // one it is not asked about again
+    accepted: u64, // how many it did
+    engine: u64, // of a worker among several, or 0
+    words: Vec<u64>,
+}
+
+fn Hc2.off() -> Hc2 { Hc2 { on: false, decl: 0, refused: NONE_U32, accepted: 0, engine: 0, words: [] } }
+
+// Says which declarations are operations of Nat, from 1 on. An unknown implementation is a definition like any
+// other. The number stays for a known one, so that the engine leaves the constant to hc.blood where that would compute.
+fn hc2_nat_ops(env: Env, mut window: Window, mut decls: Vec<Hc2Decl>) needs { Pages } {
+    let k = env.known
+    let op = 0u32
+    for name in [k.nat_add, k.nat_sub, k.nat_mul, k.nat_div, k.nat_mod, k.nat_gcd, k.nat_beq, k.nat_ble, k.nat_land, k.nat_lor, k.nat_xor, k.nat_shift_left, k.nat_shift_right, k.nat_pow] {
+        op += 1
+        let id = env.find_decl_id(name)
+        if id != NONE_U32 && matches_prelude(mut window, env, name) {
+            decls[id.to_u64()].kind = decls[id.to_u64()].kind | (op << 16)
+        }
+    }
+}
+
+// The literals above 64 bits: the place of each in this table, then for each its number of words and the words.
+fn hc2_bigs(env: Env, mut out: Vec<u32>) {
+    for _ in env.base_big_nats { out.push(0) }
+    let i = 0u64
+    while i < env.base_big_nats.len() {
+        let n = (env.base_big_nats[i].bit_len() + 63) >> 6
+        let limbs = Vec.filled<u64>(n, 0)
+        limbs_of(env.base_big_nats[i], mut limbs.slice_mut(0, n))
+        out[i] = out.len().to_u32()
+        out.push((n * 2).to_u32())
+        for l in limbs {
+            out.push(pack_u64_lo(l))
+            out.push(pack_u64_hi(l))
+        }
+        i += 1
+    }
+}
+
+// The texts in the same way, each with its number of bytes and then its bytes, four in a word.
+fn hc2_texts(env: Env, mut out: Vec<u32>) {
+    for _ in env.base_lit_strs { out.push(0) }
+    for i in 0..env.base_lit_strs.len() {
+        out[i] = out.len().to_u32()
+        let n = env.base_lit_strs[i].len()
+        out.push(n.to_u32())
+        let j = 0u64
+        while j < n {
+            let w = 0u32
+            let k = 0u64
+            while k < 4 && j + k < n {
+                w |= env.base_lit_strs[i].byte(j + k).to_u32() << (k * 8).to_u32()
+                k += 1
+            }
+            out.push(w)
+            j += 4
+        }
+    }
+}
+
+fn hc2_flag(b: bool, bit: u32) -> u32 { if b { bit } else { 0 } }
+
+// Whether check_single_decl has nothing more to look at if the engine accepts it: a safe one with
+// something before it and different level parameters, that is not an axiom or a quotient's.
+fn hc2_alone(env: Env, d: DeclEntry) -> bool {
+    if d.kind == DECL_AXIOM || d.kind == DECL_QUOT { return false }
+    if d.kind != DECL_THM && d.safety != SAFETY_SAFE { return false }
+    if d.block_order == 0 || d.block_order >= env.open_order { return false }
+    if d.lparams_len <= 1 { return true }
+    let ps = decl_lparams_view(env, d)
+    for i in 1..ps.len() {
+        for p in ps[0..i] {
+            if p == ps[i] { return false }
+        }
+    }
+    true
+}
+
+// How eagerly a declaration unfolds: 0 = not a definition. An abbreviation comes before every
+// height, so the largest heights share the number below its own.
+@inline(always)
+fn hc2_rank(d: DeclEntry) -> u32 {
+    if d.kind != DECL_DEF { return 0 }
+    if d.hint_kind == HINT_ABBREV { return 4_294_967_295 }
+    if d.hint_kind == HINT_REGULAR { return std.num.min(d.hint_height, 4_294_967_292) + 2 }
+    1
+}
+
+@inline(always)
+fn hc2_decl(env: Env, d: DeclEntry) -> Hc2Decl {
+    let flags = hc2_flag(hc2_alone(env, d), 32) | hc2_flag(d.kind == DECL_DEF && d.hint_kind == HINT_REGULAR, 16)
+    let x = Hc2Decl {
+        kind: d.kind.to_u32() | (d.quot_kind.to_u32() << 8) | (flags << 24),
+        name: d.name, lparams: d.lparams_off, nparams: d.lparams_len,
+        ty: d.type_expr, value: d.value_expr, rank: hc2_rank(d), order: d.block_order,
+        a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0,
+    }
+    if d.kind == DECL_IND || d.kind == DECL_CTOR || d.kind == DECL_REC { hc2_family(env, d, mut x) }
+    x
+}
+
+// What only the parts of an inductive block have.
+@inline(never)
+fn hc2_family(env: Env, d: DeclEntry, mut to: Hc2Decl) {
+    let k = d.aux_idx.to_u64()
+    let flags = 0u32
+    if d.kind == DECL_IND {
+        let x = env.ind_infos[k]
+        let first = if x.ctors_len == 1 { env.find_decl_id(env.decl_names_pool[x.ctors_off.to_u64()]) } else { NONE_U32 }
+        // Without exactly one constructor there is nothing to project from or to expand.
+        if first != NONE_U32 { flags = hc2_flag(x.has_projections, 1) | hc2_flag(x.has_eta, 2) }
+        to.a = x.num_params
+        to.b = first
+        to.c = x.ctors_len
+        to.d = x.num_indices
+    } else if d.kind == DECL_CTOR {
+        let x = env.ctor_infos[k]
+        to.a = x.num_params
+        to.b = env.find_decl_id(x.induct)
+        to.c = x.num_fields
+        to.d = x.cidx
+    } else {
+        let x = env.rec_infos[k]
+        flags = hc2_flag(x.k, 4) | hc2_flag(env.expands_proofs(d), 8)
+        to.a = x.num_params
+        to.b = x.num_motives
+        to.c = x.num_minors
+        to.d = x.num_indices
+        to.e = x.rules_off
+        to.f = x.rules_len
+    }
+    to.kind |= flags << 24
+}
+
+// Whether the build has the engine, for one thread or for several.
+fn hc2_there(several: bool) -> bool {
+    let words: Vec<u64> = []
+    words.push(if several { HC2_ASK_WORKERS } else { HC2_ASK })
+    hc2_call(words, 0) == 0
+}
+
+// What the engines of so many workers need, 0 for the engine for one thread. Their tables may take `huge` bytes
+// of huge pages. With `on` false there is no engine.
+@inline(never)
+fn Hc2Tables.make(env: Env, workers: u64, huge: u64) -> Hc2Tables needs { Pages } {
+    let h = Hc2Tables.none()
+    // Asked first, so that the normal build does not fill the tables in vain.
+    let several = workers > 0
+    if !hc2_there(several) { return h }
+    h.accepted = Vec.zeroed_atomic_u64(workers)
+    let window = Window.none()
+    h.decls = Vec.with_capacity<Hc2Decl>(env.decls.len() + 1)
+    for d in env.decls.view_of() { h.decls.push(hc2_decl(env, d)) }
+    hc2_nat_ops(env, mut window, mut h.decls)
+    for l in env.base_levels {
+        h.levels.push(l.tag.to_u32())
+        h.levels.push(l.a)
+        h.levels.push(l.b)
+        h.levels.push(if l.has_param { 1 } else { 0 })
+    }
+    for r in env.rec_rules {
+        h.rules.push(env.find_decl_id(r.ctor))
+        h.rules.push(r.nfields)
+        h.rules.push(r.rhs)
+    }
+    hc2_bigs(env, mut h.bigs)
+    hc2_texts(env, mut h.texts)
+    let k = env.known
+    let words: Vec<u64> = []
+    words.push(if several { HC2_BEGIN_WORKER } else { HC2_BEGIN })
+    words.push(Pages.at_expr(env.base_exprs.view_of(), b""))
+    words.push(env.base_exprs.len())
+    words.push(Pages.at_u32(env.base_us_pool.view_of(), b""))
+    words.push(env.base_us_pool.len())
+    words.push(Pages.at_u32(h.levels.view_of(), b""))
+    words.push(env.base_levels.len())
+    words.push(Pages.at_decl(h.decls.view_of(), b""))
+    words.push(env.decls.len())
+    words.push(Pages.at_u32(env.decl_by_name.view_of(), b""))
+    words.push(env.decl_by_name.len())
+    words.push(Pages.at_u32(env.decl_lparams_pool.view_of(), b""))
+    words.push(env.decl_lparams_pool.len())
+    words.push(Pages.at_u32(h.rules.view_of(), b""))
+    words.push(env.rec_rules.len())
+    for name in [k.nat, k.nat_zero, k.nat_succ, k.string_ty, k.bool_true, k.bool_false, k.quot_mk] {
+        words.push(env.find_decl_id(name).to_u64())
+    }
+    words.push(if env.format_version == "3.2.0" { 1 } else { 0 })
+    words.push(Pages.at_u32(h.bigs.view_of(), b""))
+    words.push(env.base_big_nats.len())
+    words.push(Pages.at_u32(h.texts.view_of(), b""))
+    words.push(env.base_lit_strs.len())
+    for name in [k.string_of_list, k.char_ty, k.char_of_nat, k.list_cons, k.list_nil] { words.push(env.find_decl_id(name).to_u64()) }
+    // The constructor of ByteArray, if it is a structure.
+    let family = env.find_decl_id(k.byte_array)
+    let bytes_mk = NONE_U32
+    if family != NONE_U32 && env.decls[family.to_u64()].kind == DECL_IND {
+        let x = env.ind_infos[env.decls[family.to_u64()].aux_idx.to_u64()]
+        if x.ctors_len == 1 { bytes_mk = env.find_decl_id(env.decl_names_pool[x.ctors_off.to_u64()]) }
+    }
+    words.push(bytes_mk.to_u64())
+    words.push(env.find_decl_id(k.uint8_ty).to_u64())
+    // As in Hc.str_bytes: without the known one a text has no bytes to look at.
+    let byte_of = env.find_decl_id(k.uint8_of_nat)
+    if byte_of != NONE_U32 && !matches_prelude(mut window, env, k.uint8_of_nat) { byte_of = NONE_U32 }
+    words.push(byte_of.to_u64())
+    words.push(env.find_decl_id(k.array_mk).to_u64())
+    words.push(huge)
+    h.words = move words
+    h.on = true
+    h
+}
+
+// The engine for one thread. With `on` false afterwards there is none.
+@inline(never)
+fn Hc2.begin(t: Hc2Tables) -> Hc2 {
+    let h = Hc2.off()
+    h.on = t.on && hc2_call(t.words, 0) == 0
+    h.words = Vec.filled<u64>(3, HC2_CHECK)
+    h
+}
+
+// An engine for the worker that calls this, one of `workers`. If there is no room for it `on` is false, and
+// the worker goes on without. Hc2.end gives its memory back, which nothing else does.
+@inline(never)
+fn Hc2.begin_worker(t: Hc2Tables, workers: u64) -> Hc2 {
+    let h = Hc2.off()
+    if !t.on { return h }
+    h.engine = hc2_call(t.words, workers)
+    h.on = h.engine != 0
+    h.words = Vec.filled<u64>(3, HC2_CHECK_WORKER)
+    h
+}
+
+@inline(never)
+fn Hc2.end(mut h: Hc2, t: Hc2Tables, worker: u64) {
+    if h.engine == 0 { return }
+    let _ = take(t.accepted, worker, h.accepted)
+    h.give_back()
+}
+
+@inline(never)
+fn Hc2.give_back(mut h: Hc2) {
+    if h.engine == 0 { return }
+    h.on = false
+    h.words[0] = HC2_END_WORKER
+    let _ = hc2_call(h.words, h.engine)
+    h.engine = 0
+}
+
+// Checks declarations from `i` on, with the engine for one thread or that of a worker, and returns the first
+// below `end` that is left to check_single_decl, or `end`.
+@inline(never)
+fn Hc2.accepts_from(mut h: Hc2, i: u64, end: u64) -> u64 {
+    let worker = h.engine != 0
+    h.words[0] = if worker { HC2_CHECK_RANGE_WORKER } else { HC2_CHECK_RANGE }
+    h.words[1] = i
+    h.words[2] = end
+    let at = hc2_call(h.words, h.engine)
+    h.words[0] = if worker { HC2_CHECK_WORKER } else { HC2_CHECK }
+    if at >= HC2_TRIED {
+        at -= HC2_TRIED
+        h.refused = at.to_u32()
+    }
+    if at < i || at > end { return i }
+    h.accepted += at - i
+    at
+}
+
+// True if the declaration `decl` is well typed with only what comes up to `max_order`. False says nothing.
+@inline(always)
+fn Hc2.accepts(mut h: Hc2, max_order: u32) -> bool {
+    if !h.on || h.decl == h.refused { return false }
+    h.words[1] = h.decl.to_u64()
+    h.words[2] = max_order.to_u64()
+    if hc2_call(h.words, h.engine) != 0 { return false }
+    h.accepted += 1
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Streaming parse+check pipeline (HC2_STREAM_* opcodes in scripts/hc2.c).
+
+struct Hc2Stream {
+    started: bool,
+    stopped: bool,
+    est_size: u64,
+    workers: u64,
+    huge: u64,
+    pub_decls: u64,
+    pub_levels: u64,
+    pub_us: u64,
+    pub_params: u64,
+    pub_rules: u64,
+    pub_bigs: u64,
+    pub_texts: u64,
+    known_snap: Vec<u32>,
+    decls: Vec<Hc2Decl>,
+    levels: Vec<u32>,
+    rules: Vec<u32>,
+    big_offs: Vec<u32>,
+    big_data: Vec<u32>,
+    text_offs: Vec<u32>,
+    text_data: Vec<u32>,
+    words: Vec<u64>,
+}
+
+fn Hc2Stream.new(est_size: u64, workers: u64, huge: u64) -> Hc2Stream {
+    Hc2Stream {
+        started: false, stopped: false, est_size, workers, huge,
+        pub_decls: 0, pub_levels: 0, pub_us: 0, pub_params: 0, pub_rules: 0,
+        pub_bigs: 0, pub_texts: 0,
+        known_snap: [], decls: [], levels: [],
+        rules: [], big_offs: [], big_data: [],
+        text_offs: [], text_data: [], words: [],
+    }
+}
+
+fn hc2_stream_prep() {
+    let w: Vec<u64> = []
+    w.push(HC2_STREAM_PREP)
+    let _ = hc2_call(w, 0)
+}
+
+fn hc2_stream_done(mode: u64) {
+    let w: Vec<u64> = []
+    w.push(HC2_STREAM_DONE)
+    let _ = hc2_call(w, mode)
+}
+
+fn hc2_stream_work(wid: u64, chunk: u64, workers: u64) -> u64 {
+    let w: Vec<u64> = []
+    w.push(HC2_STREAM_WORK)
+    w.push(wid)
+    w.push(chunk)
+    hc2_call(w, workers)
+}
+
+fn hc2_stream_collect(workers: u64, keep_if_eq: u64) -> (u64, Vec<u32>, Vec<u64>) needs { Pages } {
+    let w = Vec.filled<u64>(6, 0)
+    w[0] = HC2_STREAM_COLLECT
+    let ndef = hc2_call(w, 0)
+    let def_buf = Vec.filled<u32>(if ndef > 0 { ndef } else { 1 }, 0)
+    let acc_buf = Vec.filled<u64>(workers, 0)
+    w[1] = Pages.at_u32(def_buf.view_of(), b"")
+    w[2] = ndef
+    w[3] = Pages.at_u64(acc_buf.view_of(), b"")
+    w[4] = workers
+    w[5] = keep_if_eq
+    let checked = hc2_call(w, 0)
+    def_buf.truncate(ndef)
+    (checked, move def_buf, move acc_buf)
+}
+
+fn stream_known_ids(env: Env, mut out: Vec<u32>) {
+    let k = env.known
+    out.clear()
+    for name in [
+        k.nat, k.nat_zero, k.nat_succ, k.string_ty, k.bool_true, k.bool_false, k.quot_mk,
+        k.string_of_list, k.char_ty, k.char_of_nat, k.list_cons, k.list_nil,
+        k.byte_array, k.uint8_ty, k.uint8_of_nat, k.array_mk,
+    ] {
+        out.push(env.find_decl_id(name))
+    }
+}
+
+fn stream_known_unchanged(env: Env, snap: [u32]) -> bool {
+    let cur = Vec.with_capacity<u32>(32)
+    stream_known_ids(env, mut cur)
+    if cur.len() != snap.len() { return false }
+    for i in 0..cur.len() {
+        if cur[i] != snap[i] { return false }
+    }
+    true
+}
+
+// Like hc2_decl, for unscaled DeclEntry during streaming parse (before decl_ids scales by 4).
+fn hc2_decl_raw(env: Env, d: DeclEntry) -> Hc2Decl {
+    let mut_d = d
+    mut_d.type_expr = expr_id(d.type_expr.to_u64())
+    if d.value_expr != NONE_U32 { mut_d.value_expr = expr_id(d.value_expr.to_u64()) }
+    hc2_decl(env, mut_d)
+}
+
+fn Hc2Stream.begin_now(mut s: Hc2Stream, env: Env) -> bool needs { Pages } {
+    let k = env.known
+    let window = Window.none()
+    let est_exprs = s.est_size / 58
+    let max_exprs = env.base_exprs.len()
+    let max_decls = std.num.max(2_097_152, s.est_size / 2000)
+    let max_levels = std.num.max(1_048_576, s.est_size / 1000)
+    let max_us = std.num.max(16_777_216, s.est_size / 100)
+    let max_params = std.num.max(4_194_304, s.est_size / 500)
+    let max_rules = std.num.max(1_048_576, s.est_size / 2000)
+    let max_names = std.num.max(8_388_608, s.est_size / 400)
+    s.words.clear()
+    s.words.push(HC2_STREAM_BEGIN)
+    s.words.push(Pages.at_expr(env.base_exprs.view_of(), b""))
+    s.words.push(max_exprs)
+    s.words.push(est_exprs)
+    s.words.push(max_decls)
+    s.words.push(max_levels)
+    s.words.push(max_us)
+    s.words.push(max_params)
+    s.words.push(max_rules)
+    s.words.push(max_names)
+    for name in [k.nat, k.nat_zero, k.nat_succ, k.string_ty, k.bool_true, k.bool_false, k.quot_mk] {
+        s.words.push(env.find_decl_id(name).to_u64())
+    }
+    s.words.push(if env.format_version == "3.2.0" { 1 } else { 0 })
+    for name in [k.string_of_list, k.char_ty, k.char_of_nat, k.list_cons, k.list_nil] {
+        s.words.push(env.find_decl_id(name).to_u64())
+    }
+    let family = env.find_decl_id(k.byte_array)
+    let bytes_mk = NONE_U32
+    if family != NONE_U32 && env.decls[family.to_u64()].kind == DECL_IND {
+        let x = env.ind_infos[env.decls[family.to_u64()].aux_idx.to_u64()]
+        if x.ctors_len == 1 { bytes_mk = env.find_decl_id(env.decl_names_pool[x.ctors_off.to_u64()]) }
+    }
+    s.words.push(bytes_mk.to_u64())
+    s.words.push(env.find_decl_id(k.uint8_ty).to_u64())
+    let byte_of = env.find_decl_id(k.uint8_of_nat)
+    if byte_of != NONE_U32 && !matches_prelude_scaled(mut window, env, k.uint8_of_nat, true) { byte_of = NONE_U32 }
+    s.words.push(byte_of.to_u64())
+    s.words.push(env.find_decl_id(k.array_mk).to_u64())
+    s.words.push(s.huge)
+    if hc2_call(s.words, s.workers) != 0 { return false }
+    stream_known_ids(env, mut s.known_snap)
+    s.started = true
+    true
+}
+
+fn Hc2Stream.maybe_publish(mut s: Hc2Stream, env: Env, cur_exprs: u64, has_gaps: bool, final_flush: bool) needs { Pages } {
+    if s.stopped { return }
+    if has_gaps {
+        s.stopped = true
+        return
+    }
+    let total = env.decls.len()
+    if !s.started {
+        if final_flush || total < STREAM_BEGIN_DECLS || cur_exprs < 65_536 { return }
+        if !s.begin_now(env) {
+            s.stopped = true
+            return
+        }
+    } else if !final_flush && total - s.pub_decls < STREAM_BATCH_DECLS {
+        return
+    }
+    if !stream_known_unchanged(env, s.known_snap.view_of()) {
+        s.stopped = true
+        return
+    }
+    let pub_end = total
+    if !final_flush {
+        // Never split a mutual inductive block across a watermark.
+        let last_ord = env.decls[total - 1].block_order
+        while pub_end > s.pub_decls && env.decls[pub_end - 1].block_order == last_ord {
+            pub_end -= 1
+        }
+    }
+    if pub_end <= s.pub_decls { return }
+
+    // Closedness and open_order are enforced off the parser thread by shared_safe_inc in hc2.c.
+    s.decls.clear()
+    for i in s.pub_decls..pub_end {
+        s.decls.push(hc2_decl_raw(env, env.decls[i]))
+    }
+    // Tag Nat operations as their declarations appear in any published batch.
+    let window = Window.none()
+    let k = env.known
+    let op = 0u32
+    for name in [k.nat_add, k.nat_sub, k.nat_mul, k.nat_div, k.nat_mod, k.nat_gcd, k.nat_beq, k.nat_ble, k.nat_land, k.nat_lor, k.nat_xor, k.nat_shift_left, k.nat_shift_right, k.nat_pow] {
+        op += 1
+        let id = env.find_decl_id(name)
+        if id != NONE_U32 && id.to_u64() >= s.pub_decls && id.to_u64() < pub_end && matches_prelude_scaled(mut window, env, name, true) {
+            let idx = id.to_u64() - s.pub_decls
+            s.decls[idx].kind |= op << 16
+        }
+    }
+
+    s.levels.clear()
+    let nl = env.base_levels.len()
+    for i in s.pub_levels..nl {
+        let l = env.base_levels[i]
+        s.levels.push(l.tag.to_u32())
+        s.levels.push(l.a)
+        s.levels.push(l.b)
+        s.levels.push(if l.has_param { 1 } else { 0 })
+    }
+    s.rules.clear()
+    let nr = env.rec_rules.len()
+    for i in s.pub_rules..nr {
+        let r = env.rec_rules[i]
+        s.rules.push(env.find_decl_id(r.ctor))
+        s.rules.push(r.nfields)
+        s.rules.push(expr_id(r.rhs.to_u64()))
+    }
+    s.big_offs.clear()
+    s.big_data.clear()
+    let nb = env.base_big_nats.len()
+    for i in s.pub_bigs..nb {
+        let n = (env.base_big_nats[i].bit_len() + 63) >> 6
+        let limbs = Vec.filled<u64>(n, 0)
+        limbs_of(env.base_big_nats[i], mut limbs.slice_mut(0, n))
+        s.big_offs.push(s.big_data.len().to_u32())
+        s.big_data.push((n * 2).to_u32())
+        for l in limbs {
+            s.big_data.push(pack_u64_lo(l))
+            s.big_data.push(pack_u64_hi(l))
+        }
+    }
+    s.text_offs.clear()
+    s.text_data.clear()
+    let nt = env.base_lit_strs.len()
+    for i in s.pub_texts..nt {
+        s.text_offs.push(s.text_data.len().to_u32())
+        let n = env.base_lit_strs[i].len()
+        s.text_data.push(n.to_u32())
+        let j = 0u64
+        while j < n {
+            let w = 0u32
+            let k = 0u64
+            while k < 4 && j + k < n {
+                w |= env.base_lit_strs[i].byte(j + k).to_u32() << (k * 8).to_u32()
+                k += 1
+            }
+            s.text_data.push(w)
+            j += 4
+        }
+    }
+
+    let nu = env.base_us_pool.len()
+    let np = env.decl_lparams_pool.len()
+    s.words.clear()
+    s.words.push(HC2_STREAM_PUBLISH)
+    s.words.push(if s.decls.len() > 0 { Pages.at_decl(s.decls.view_of(), b"") } else { 0 })
+    s.words.push(s.decls.len())
+    s.words.push(if s.levels.len() > 0 { Pages.at_u32(s.levels.view_of(), b"") } else { 0 })
+    s.words.push(nl - s.pub_levels)
+    s.words.push(if nu > s.pub_us { Pages.at_u32(env.base_us_pool.view_of()[s.pub_us..nu], b"") } else { 0 })
+    s.words.push(nu - s.pub_us)
+    s.words.push(if np > s.pub_params { Pages.at_u32(env.decl_lparams_pool.view_of()[s.pub_params..np], b"") } else { 0 })
+    s.words.push(np - s.pub_params)
+    s.words.push(if s.rules.len() > 0 { Pages.at_u32(s.rules.view_of(), b"") } else { 0 })
+    s.words.push(nr - s.pub_rules)
+    s.words.push(env.names.len())
+    s.words.push(if s.big_offs.len() > 0 { Pages.at_u32(s.big_offs.view_of(), b"") } else { 0 })
+    s.words.push(s.big_offs.len())
+    s.words.push(if s.big_data.len() > 0 { Pages.at_u32(s.big_data.view_of(), b"") } else { 0 })
+    s.words.push(s.big_data.len())
+    s.words.push(if s.text_offs.len() > 0 { Pages.at_u32(s.text_offs.view_of(), b"") } else { 0 })
+    s.words.push(s.text_offs.len())
+    s.words.push(if s.text_data.len() > 0 { Pages.at_u32(s.text_data.view_of(), b"") } else { 0 })
+    s.words.push(s.text_data.len())
+    s.words.push(cur_exprs)
+    if hc2_call(s.words, 0) != 0 {
+        s.stopped = true
+        return
+    }
+    s.pub_decls = pub_end
+    s.pub_levels = nl
+    s.pub_us = nu
+    s.pub_params = np
+    s.pub_rules = nr
+    s.pub_bigs = nb
+    s.pub_texts = nt
+}

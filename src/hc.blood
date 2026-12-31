@@ -163,7 +163,8 @@ struct ReadKey { a: u64, b: u64 }
 @repr(C)
 @derive(Copy)
 struct ReadEnt { key: ReadKey, val: u32, ty: u32 }
-// Sixteen words that go together, see pack_wide.
+// Sixteen words that go together, see pack_wide. build_optimized.py makes one vector of them if
+// the processor has that.
 @repr(C)
 @derive(Copy)
 struct Words { lo: simd<u32, 8>, hi: simd<u32, 8> }
@@ -303,7 +304,9 @@ fn Hc.wide_window(h: Hc, from: u64, m: u64) -> Words {
     pack_wide(h.packs, Words { lo, hi }, m)
 }
 
-// The words of `v` that `m` has bits for, in order, then zeros.
+// The words of `v` that `m` has bits for, in order, then zeros. The functions from here to
+// `put_wide` are each replaced by a few instructions if the processor has AVX-512, see
+// avx512.py. So they have to stay functions of their own, and have no other effect.
 @inline(never)
 @overflow(wrap)
 fn pack_words(packs: [u32; 8192], v: simd<u32, 8>, m: u64) -> simd<u32, 8> {
@@ -395,7 +398,8 @@ fn Hc.keep_type(mut h: Hc, at: Found, ty: u32) {
     }
 }
 
-// Lane i of the result is lane order[i] % 8 of `v`.
+// Lane i of the result is lane order[i] % 8 of `v`. build_optimized.py replaces the body by
+// the instruction that does this, so it has to stay a function of its own.
 @inline(always)
 fn pick_words(v: simd<u32, 8>, order: simd<u32, 8>) -> simd<u32, 8> {
     let from = std.simd.u32x8.to_array(v)
@@ -544,6 +548,7 @@ pub struct Hc {
     many_mask: u64,
     eqs_mask: u64,
     pub window: Window, // see regions.blood
+    pub second: Hc2, // see hc2.blood
 }
 
 // Finds the free variables of every expression, and whether it has several parents.
@@ -700,6 +705,8 @@ fn share_use(mut seen: Vec<u8>, mut exprs: Vec<ExprNode>, e: u32) {
     }
 }
 
+const HC_REST: u64 = 1_048_576
+
 // The least power of two from 1024 on that is not below `n`, or `most`.
 fn hc_table(n: u64, most: u64) -> u64 {
     let size = 1024u64
@@ -707,8 +714,21 @@ fn hc_table(n: u64, most: u64) -> u64 {
     size
 }
 
-pub fn Hc.for_workers(env: Env, workers: u64) -> Hc {
-    let all = env.base_exprs.len()
+pub fn Hc.for_workers(env: Env, workers: u64) -> Hc { Hc.for_work(env, workers, env.base_exprs.len(), env.base_exprs.len()) }
+
+// The same if it only gets what the second engine leaves (see hc2.blood). That is little, but it
+// would touch pages everywhere in tables for all expressions. Several workers leave less to each, and
+// what they begin with is cleared once for each of them. The tables grow when they are full.
+pub fn Hc.for_rest(env: Env, workers: u64) -> Hc {
+    let n = env.base_exprs.len()
+    let most = if workers > 1 { HC_REST / 16 } else { HC_REST }
+    let seen = if n < most { n } else { most }
+    // One worker has room set aside for more, which costs nothing if it is not used.
+    Hc.for_work(env, workers, if workers > 1 { seen } else { n }, seen)
+}
+
+// The tables are for `all` expressions. `seen` is how many a worker will see if it is the only one.
+fn Hc.for_work(env: Env, workers: u64, all: u64, seen: u64) -> Hc {
     let share = 1u64
     while share < workers && share < 32 { share *= 2 }
     let atoms = hc_table(all, HC_ATOMS / share)
@@ -725,12 +745,15 @@ pub fn Hc.for_workers(env: Env, workers: u64) -> Hc {
     if share == 1 {
         // One worker sees every expression once, so their number tells how full these
         // get. Hashing spreads the entries, and every page of a table is touched.
-        atoms = hc_table(all / 4, HC_ATOMS)
-        opened = hc_table(all / 2, HC_ATOMS)
-        tab = hc_table(all + all / 3, tab)
-        ltab = hc_table(all / 5 * 2, ltab)
+        let n = seen
+        if n < all { slots = hc_table(n, slots) }
+        atoms = hc_table(n / 4, HC_ATOMS)
+        opened = hc_table(n / 2, HC_ATOMS)
+        tab = hc_table(n + n / 3, tab)
+        ltab = hc_table(n / 5 * 2, ltab)
     }
-    // With one worker the nodes and the tables with a mask of their own are large enough for a mapping each.
+    // With one worker the nodes are in a mapping of their own, as nodes_apart needs it. And so are
+    // the tables with a mask of their own, which the optimised build moves as well.
     let least = if share == 1 { SETTLED_MIN } else { 0 }
     Hc.with_sizes(env, HcSizes {
         reads, nodes: at_least(reads, least), slots, atoms, opened, uses: 65_536, fields: 65_536, tab, ltab,
@@ -871,6 +894,7 @@ fn Hc.with_sizes(env: Env, z: HcSizes) -> Hc {
         huge: 0,
         keep_nodes: z.keep,
         window: Window.none(),
+        second: Hc2.off(),
         patient: false,
         careful: false,
         trying: false,
@@ -894,6 +918,7 @@ fn Hc.with_sizes(env: Env, z: HcSizes) -> Hc {
 // The first node is a placeholder for values that are never read, and the second is HC_SUCC.
 fn Hc.clear(mut h: Hc) needs { Pages } {
     h.nodes.clear()
+    let _ = nodes_apart(mut h.nodes, 1)
     h.room = 0
     h.arg_end = 0
     h.lend = 1
@@ -903,14 +928,18 @@ fn Hc.clear(mut h: Hc) needs { Pages } {
     h.reset_direct()
     h.placeholders()
     h.ls.reset()
-    let evals_len = h.evals.len()
-    h.evals = [] // free the old table before making another
-    h.evals = read_memo(evals_len)
-    let many_len = h.many.len()
-    h.many = []
-    h.many = many_memo(many_len)
+    if reads_apart(mut h.evals) == 0 {
+        let n = h.evals.len()
+        h.evals = [] // free the old table before making another
+        h.evals = read_memo(n)
+    }
+    if many_apart(mut h.many) == 0 {
+        let n = h.many.len()
+        h.many = []
+        h.many = many_memo(n)
+    }
     h.checks.reset()
-    h.eqs = hc_zero_ents(h.eqs.len())
+    if atoms_apart(mut h.eqs) == 0 { h.eqs = hc_zero_ents(h.eqs.len()) }
     h.lvls.reset()
     h.one_of.reset()
     h.alike.reset()
@@ -936,9 +965,30 @@ fn hc_fields(n: u64) -> Vec<FieldEnt> {
 
 // What `in_table` relies on for the tables with a mask of their own. None of them changes its
 // length after with_sizes. The others compute the mask from the length.
+//
+// A Vec without memory of its own has the capacity 0, and each write looks for that.
+// build_optimized.py leaves this out for the tables that own_memory is asked about here, so
+// they must have memory whenever they are written to: none is ever replaced by a Vec.new() that
+// something is then written to, and those that grow only do so.
+//
+// It also leaves out the check whether there is room for one more node, see set_room.
 @inline(never)
 fn Hc.masks_fit(h: Hc) {
     assert(h.nodes.len() < h.nodes.cap() && h.room < h.nodes.cap())
+    assert(own_memory(h.nodes) != 0)
+    assert(own_memory(h.args) != 0)
+    assert(own_memory(h.tab) != 0)
+    assert(own_memory(h.lpool) != 0)
+    assert(own_memory(h.ltab) != 0)
+    assert(own_memory(h.atoms) != 0)
+    assert(own_memory(h.uses) != 0)
+    assert(own_memory(h.opened) != 0)
+    assert(own_memory(h.evals) != 0)
+    assert(own_memory(h.many) != 0)
+    assert(own_memory(h.eqs) != 0)
+    assert(own_memory(h.fields) != 0)
+    assert(own_memory(h.vals) != 0)
+    assert(own_memory(h.binders) != 0)
     assert(h.evals.len() > 0 && h.evals_mask < h.evals.len())
     assert(h.many.len() > 0 && h.many_mask < h.many.len())
     assert(h.atoms.len() > 0 && h.atoms_mask < h.atoms.len())
@@ -963,8 +1013,8 @@ fn Hc.placeholders(mut h: Hc) {
 }
 
 fn Hc.reset_direct(mut h: Hc) {
-    h.opened = hc_zero_ents(h.opened.len())
-    h.atoms = hc_zero_ents(h.atoms.len())
+    if atoms_apart(mut h.opened) == 0 { h.opened = hc_zero_ents(h.opened.len()) }
+    if atoms_apart(mut h.atoms) == 0 { h.atoms = hc_zero_ents(h.atoms.len()) }
     hc_mark_atoms(mut h.atoms)
     h.uses = hc_uses(h.uses.len())
     h.projs = [ProjEnt { m: 0, id: 0, list: 0 }; 8192]
@@ -990,13 +1040,19 @@ fn hc_fill0(mut v: Vec<u64>) {
     v = flat_zero_u64(n)
 }
 
+// The capacity as it is in memory, which is 0 for a Vec that only borrows what it has. `cap()`
+// gives the length then, so build_optimized.py puts a load of that field here.
+@inline(never)
+fn own_memory<T>(v: Vec<T>) -> u64 { v.cap() }
+
 // Says that `slot` is less than `n`, the length of the table that it is used for next.
-// It may only be called where `slot` is the bitwise and of something with `n - 1`, for `n` > 0: that
+// build_optimized.py takes this as given and leaves the check of that index out, so it may
+// only be called where `slot` is the bitwise and of something with `n - 1`, for `n` > 0: that
 // is less than `n` whatever the hash is. Or `slot` is a declaration that has just been found to be
 // less than `visible`, by decl_id, node_decl or in place, and `n` the length of `env.decls` or of a
 // table by declaration: Hc.decls_fit asserts that these are not shorter. Or `slot` is a place among
 // the at most 16 arguments that eval_app and infer_app have on the stack, `n` is 16, and the loop
-// that counts it says why it is less.
+// that counts it says why it is less. The normal build checks the index as always.
 @inline(always)
 fn in_table(slot: u64, n: u64) -> u64 { slot }
 
@@ -1230,7 +1286,7 @@ fn Hc.nodes_full(mut h: Hc) {
     if h.nodes.len() * 2 > h.tab.len() { h.tab = hc_grow(h.tab) }
     if h.nodes.len() > h.max_nodes { h.set_steps(0) }
     let n = h.nodes.len()
-    if n == h.nodes.cap() { h.nodes.reserve(n) }
+    if n == h.nodes.cap() && nodes_apart(mut h.nodes, 0) == 0 { h.nodes.reserve(n) }
     // The next one, which has the number `n`, must have an id. `room` is at most max_nodes, so every
     // number this large was asked for here.
     assert(n < h.nodes.cap() && n < MAX_EXPRS)
@@ -4723,16 +4779,9 @@ fn Hc.rank(h: Hc, env: Env, v: u32) -> u32 fails { HcStop } {
     decl_rank(env, h.node_decl(hd)?)
 }
 
-// How eagerly a declaration unfolds: 0 = not a definition. An abbreviation comes before every
-// height, so the largest heights share the number below its own. `id` comes from node_decl.
+// `id` comes from node_decl.
 @inline(always)
-fn decl_rank(env: Env, id: u32) -> u32 {
-    let d = env.decls[in_table(id.to_u64(), env.decls.len())]
-    if d.kind != DECL_DEF { return 0 }
-    if d.hint_kind == HINT_ABBREV { return 4_294_967_295 }
-    if d.hint_kind == HINT_REGULAR { return std.num.min(d.hint_height, 4_294_967_292) + 2 }
-    1
-}
+fn decl_rank(env: Env, id: u32) -> u32 { hc2_rank(env.decls[in_table(id.to_u64(), env.decls.len())]) }
 
 // True when a well-typed expression is definitely a proposition. Walking
 // under a forall is sound because imax u 0 is zero, for every u.
